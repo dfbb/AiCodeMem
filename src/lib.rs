@@ -14,3 +14,4 @@ pub mod wiki;
 pub mod retrieval;
 pub mod decay;
 pub mod projector;
+pub mod lint;

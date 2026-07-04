@@ -32,6 +32,14 @@ enum Command {
         #[command(subcommand)]
         action: WebAction,
     },
+    /// Store an encrypted LLM API key in settings.toml.
+    KeySet {
+        /// The API key to encrypt and store.
+        key: String,
+        /// Provider override (default: keeps existing provider).
+        #[arg(long)]
+        provider: Option<String>,
+    },
     /// Show daemon status, cursors, active projects.
     Status,
 }
@@ -120,6 +128,17 @@ fn main() -> anyhow::Result<()> {
         Command::Web { action: WebAction::ResetKey } => {
             let token = aicodemem::webtoken::reset(&paths.web_token())?;
             println!("New web login key: {token}");
+        }
+        Command::KeySet { key, provider } => {
+            let mk = MasterKey::load_or_create(&paths.master_key())?;
+            let enc = aicodemem::crypto::encrypt_api_key(&mk, &key, "llm.api_key");
+            let mut settings = aicodemem::config::Settings::load_or_default(&paths.settings_toml())?;
+            settings.llm.api_key_enc = enc;
+            if let Some(p) = provider {
+                settings.llm.provider = p;
+            }
+            settings.save(&paths.settings_toml())?;
+            println!("API key stored and encrypted.");
         }
         Command::Status => {
             let _mk = MasterKey::load_or_create(&paths.master_key())?;

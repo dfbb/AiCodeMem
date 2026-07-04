@@ -36,10 +36,6 @@ pub fn run_once_with(
 
     for item in &items {
         let signals = detect_signals(&item.messages, &settings.extract);
-        // Persist this session's signals BEFORE tiering so the cross-session
-        // frequency (negative-signal promotion) sees them.
-        crate::extractor::signals::persist_signals(
-            &db, item.session.client, &item.session.session_id, &signals, now_ms)?;
         let mut has_high_freq_negative = false;
         for s in signals.iter().filter(|s| s.kind.is_negative()) {
             if should_promote(&db, s.kind, &s.pattern, s.project.as_deref(), &settings.extract)? {
@@ -54,8 +50,27 @@ pub fn run_once_with(
             continue;
         }
         if let Some(llm) = llm {
+            // Persist signals AFTER confirming we will ingest, so a failed/
+            // LLM-absent pass cannot duplicate signals on the next retry.
+            crate::extractor::signals::persist_signals(
+                &db, item.session.client, &item.session.session_id, &signals, now_ms)?;
             crate::extractor::ingest::ingest_session(&mut db, paths, llm, item, &signals, tier, now_ms)?;
             ingested += 1;
+
+            // Run projections: project wiki index to global per-client targets.
+            let home = std::env::var("HOME").ok().map(std::path::PathBuf::from);
+            if let Some(home) = home {
+                let body = std::fs::read_to_string(paths.wiki_dir().join("index.md"))
+                    .unwrap_or_default();
+                let signal_pattern = signals.iter()
+                    .find(|s| s.kind.is_negative())
+                    .map(|s| s.pattern.as_str());
+                if let Err(e) = crate::projector::run_projections(
+                    &db, &home, &body, signal_pattern, now_ms,
+                ) {
+                    tracing::warn!("run_projections failed: {e}");
+                }
+            }
         }
         // No LLM configured: leave the anchor unadvanced; the session is
         // retried on a later pass once the LLM is available.
@@ -158,6 +173,50 @@ fn run_lint_pass(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64
         &index_md, &sampled, now_ms,
     )?;
     tracing::info!("lint pass applied {n} ops");
+
+    // Improvement re-eval: for each projection with a signal_pattern, compare
+    // before/after frequency and record a marker. Heuristic only, no LLM.
+    let projections: Vec<(String, String, String, i64)> = {
+        let mut stmt = db.conn().prepare(
+            "SELECT target_file, signal_pattern, \
+             COALESCE((SELECT kind FROM signals WHERE pattern=projections.signal_pattern LIMIT 1), 'rejection'), \
+             projected_at \
+             FROM projections WHERE signal_pattern IS NOT NULL"
+        )?;
+        let rows: Vec<_> = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+        rows
+    };
+    for (target_file, signal_pattern, kind_str, projected_at) in projections {
+        use crate::extractor::signals::SignalKind;
+        let kind = match kind_str.as_str() {
+            "rejection"        => SignalKind::Rejection,
+            "repeated_command" => SignalKind::RepeatedCommand,
+            "error_then_fix"   => SignalKind::ErrorThenFix,
+            "retry_storm"      => SignalKind::RetryStorm,
+            "interrupt"        => SignalKind::Interrupt,
+            "clarification"    => SignalKind::Clarification,
+            _                  => SignalKind::Rejection,
+        };
+        match crate::lint::reeval::evaluate_page(
+            &db, &target_file, kind, &signal_pattern, projected_at, now_ms,
+        ) {
+            Ok(marker) => {
+                if let Err(e) = crate::lint::reeval::record_marker(&db, &target_file, marker, now_ms) {
+                    tracing::warn!("reeval record_marker failed for {target_file}: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("reeval evaluate_page failed for {target_file}: {e}"),
+        }
+    }
     Ok(())
 }
 

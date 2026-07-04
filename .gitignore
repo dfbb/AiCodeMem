@@ -19,3 +19,12 @@ target
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# Local design docs (kept local, not published)
+docs/superpowers/
+
+# Downloaded embedding model weights
+model/
+
+# Vendored reference projects (read-only, for research)
+3rd/

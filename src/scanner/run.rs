@@ -65,9 +65,34 @@ mod tests {
     use super::*;
     use crate::db::Db;
     use crate::scanner::claude_code::ClaudeCodeReader;
+    use crate::scanner::opencode::OpenCodeReader;
     use crate::scanner::{HistoryReader, SessionState};
+    use rusqlite::Connection;
     use std::io::Write;
     use tempfile::tempdir;
+
+    #[test]
+    fn opencode_reader_integrates_with_scan_jsonl_once() {
+        let tmp = tempdir().unwrap();
+        let db_path = tmp.path().join("opencode.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, data TEXT, time_created INTEGER, UNIQUE(session_id, seq));
+             INSERT INTO session VALUES ('oc1','/Users/x/proj','t',1000,2000);
+             INSERT INTO session_message VALUES ('m1','oc1','user',1,'{\"type\":\"user\",\"text\":\"hello\",\"time\":{\"created\":2000}}',2000);",
+        ).unwrap();
+        drop(conn);
+
+        let db = Db::open_in_memory().unwrap();
+        let readers: Vec<Box<dyn HistoryReader>> = vec![Box::new(OpenCodeReader::new(db_path))];
+        // now far in the future => quiet period elapsed => Complete
+        let items = scan_jsonl_once(&db, &readers, 14400, 9_000_000_000_000).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, SessionState::Complete);
+        assert_eq!(items[0].advanced.last_rowid, 1, "seq cursor advanced");
+        assert_eq!(items[0].messages.len(), 1);
+    }
 
     #[test]
     fn scan_returns_complete_items_without_advancing_persisted_anchor() {

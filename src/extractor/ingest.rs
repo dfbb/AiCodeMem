@@ -151,3 +151,450 @@ pub fn parse_ops(llm_json: &str) -> Result<Vec<FileOp>> {
     serde_json::from_str::<Vec<FileOp>>(&llm_json[start..=end])
         .context("LLM ops JSON did not parse into file operations")
 }
+
+/// Provenance line written into page frontmatter `sources` and used in
+/// log.md: `client:session:range` (design doc lines 81–83).
+pub fn source_line(client: ClientId, session_id: &str, range: (i64, i64)) -> String {
+    format!("{}:{}:{}-{}", client.as_str(), session_id, range.0, range.1)
+}
+
+/// Daemon-side promotion guarantee (design doc lines 368, 380): when any
+/// negative signal of this session is cross-session frequent, every pitfall
+/// page written by this batch is forced to `tier: procedural` (decay-exempt)
+/// regardless of what tier the LLM chose.
+pub fn enforce_pitfall_promotion(ops: &mut [FileOp], has_promoted_negative: bool) {
+    if !has_promoted_negative {
+        return;
+    }
+    for op in ops.iter_mut() {
+        if let FileOp::Upsert { path, tier, .. } = op {
+            if path.starts_with("pitfalls/") {
+                *tier = "procedural".to_string();
+            }
+        }
+    }
+}
+
+/// Turn raw LLM ops into journal-ready ops:
+/// - high-overlap upserts are redirected to `target_path` (in-place update,
+///   design doc lines 434, 438); moderate/low keep their own path;
+/// - every path is validated against the wiki root;
+/// - upsert bodies are wrapped with rendered frontmatter (tier + merged
+///   sources), so `ops_json` in the journal holds the FINAL file bytes and
+///   crash replay is byte-identical.
+pub fn finalize_ops(paths: &Paths, ops: Vec<FileOp>, source: &str) -> Result<Vec<FileOp>> {
+    let wiki = paths.wiki_dir();
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            FileOp::Upsert { path, tier, content, overlap, target_path } => {
+                let rel = if parse_overlap(&overlap) == Overlap::High {
+                    target_path.clone().unwrap_or(path)
+                } else {
+                    path
+                };
+                let abs = wiki::validate_wiki_path(&wiki, &rel)?;
+                let existing = std::fs::read_to_string(&abs).ok();
+                let existing_sources = existing.as_deref().map(wiki::parse_sources).unwrap_or_default();
+                let sources = wiki::merge_sources(&existing_sources, &[source.to_string()]);
+                let full = wiki::render_page(&tier, &sources, &content);
+                out.push(FileOp::Upsert {
+                    path: rel,
+                    tier,
+                    content: full,
+                    overlap,
+                    target_path: None,
+                });
+            }
+            FileOp::Append { path, content } => {
+                wiki::validate_wiki_path(&wiki, &path)?;
+                out.push(FileOp::Append { path, content });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Full ingest for one complete session at the decided tier. Skip = advance
+/// the cursor only (zero tokens, design doc line 378). Light/Full = redacted
+/// prompt -> LLM ops -> promotion enforcement -> finalize -> journal commit
+/// (which atomically advances the ingest anchor). FTS reindex of the written
+/// pages is the daemon's follow-up (plans 06+), not done here.
+pub fn ingest_session(
+    db: &mut Db,
+    paths: &Paths,
+    llm: &dyn LlmClient,
+    item: &ScanItem,
+    signals: &[Signal],
+    tier: IngestTier,
+    now_ms: i64,
+) -> Result<()> {
+    let client = item.session.client;
+    let session_id = item.session.session_id.clone();
+
+    if tier == IngestTier::Skip {
+        return cursor::commit_ingest(&*db, client, &session_id, &item.advanced);
+    }
+
+    wiki::init_wiki(paths)?;
+    let old = cursor::load(&*db, client, &session_id)?;
+    // Ingest range for the deterministic op_id and provenance line. Byte-offset
+    // clients use last_byte_offset; seq-cursor clients (opencode) keep offset
+    // at 0 and use last_rowid — max() picks whichever the client advances, so
+    // successive batches of the same session never collide on op_id.
+    let range = (
+        old.last_byte_offset.max(old.last_rowid),
+        item.advanced.last_byte_offset.max(item.advanced.last_rowid),
+    );
+    let op_id = journal::op_id_for_ingest(client, &session_id, range);
+
+    let index_md = std::fs::read_to_string(paths.wiki_dir().join("index.md"))?;
+    let schema_md = std::fs::read_to_string(paths.wiki_dir().join("schema.md"))?;
+    let mut prompt = build_ingest_prompt(&item.messages, signals, &index_md, &schema_md);
+    prompt.push_str(match tier {
+        IngestTier::Light => LIGHT_INSTRUCTIONS,
+        _ => FULL_INSTRUCTIONS,
+    });
+
+    let resp = llm.chat(&ChatRequest {
+        // Left empty on purpose: the daemon (M14) wraps its configured client
+        // in `WithDefaultModel`, which fills this from `LlmSettings.model`.
+        model: String::new(),
+        messages: vec![ChatMessage { role: "user".into(), content: prompt }],
+    })?;
+    let mut ops = parse_ops(&resp.content)?;
+
+    let settings = Settings::load_or_default(&paths.settings_toml())?;
+    let mut has_promoted = false;
+    for s in signals.iter().filter(|s| s.kind.is_negative()) {
+        if should_promote(&*db, s.kind, &s.pattern, s.project.as_deref(), &settings.extract)? {
+            has_promoted = true;
+            break;
+        }
+    }
+    enforce_pitfall_promotion(&mut ops, has_promoted);
+
+    let source = source_line(client, &session_id, range);
+    let ops = finalize_ops(paths, ops, &source)?;
+    journal::commit_file_ops(
+        db,
+        paths,
+        &op_id,
+        "ingest",
+        &ops,
+        Some((client, session_id, item.advanced.clone())),
+        now_ms,
+    )
+}
+
+/// Adapter for M14: wraps a configured client and fills `ChatRequest.model`
+/// from `LlmSettings.model` when the caller (e.g. `ingest_session`) leaves it
+/// empty. Keeps `ingest_session`'s signature free of config plumbing.
+pub struct WithDefaultModel<C: LlmClient> {
+    pub inner: C,
+    pub model: String,
+}
+
+impl<C: LlmClient> LlmClient for WithDefaultModel<C> {
+    fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+        if req.model.is_empty() {
+            let filled = ChatRequest {
+                model: self.model.clone(),
+                messages: req.messages.clone(),
+            };
+            self.inner.chat(&filled)
+        } else {
+            self.inner.chat(req)
+        }
+    }
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+    use crate::wiki::FileOp;
+
+    #[test]
+    fn parses_design_doc_example() {
+        let json = r###"[
+          {"op": "upsert", "path": "pitfalls/npm-peer-dep-conflict.md", "tier": "episodic", "content": "..."},
+          {"op": "append", "path": "index.md", "content": "- [npm peer dep](pitfalls/npm-peer-dep-conflict.md)"},
+          {"op": "append", "path": "log.md", "content": "## ingest"}
+        ]"###;
+        let ops = parse_ops(json).unwrap();
+        assert_eq!(ops.len(), 3);
+        assert!(matches!(&ops[0], FileOp::Upsert { tier, .. } if tier == "episodic"));
+        assert!(matches!(&ops[1], FileOp::Append { path, .. } if path == "index.md"));
+    }
+
+    #[test]
+    fn strips_code_fences_and_prose_around_the_array() {
+        let reply = "Here are the operations:\n```json\n[{\"op\":\"append\",\"path\":\"log.md\",\"content\":\"x\"}]\n```\nDone.";
+        let ops = parse_ops(reply).unwrap();
+        assert_eq!(ops.len(), 1);
+    }
+
+    #[test]
+    fn upsert_overlap_and_target_path_parse() {
+        let json = r#"[{"op":"upsert","path":"pitfalls/new.md","content":"c",
+                        "overlap":"high","target_path":"pitfalls/existing.md"}]"#;
+        let ops = parse_ops(json).unwrap();
+        match &ops[0] {
+            FileOp::Upsert { overlap, target_path, .. } => {
+                assert_eq!(overlap, "high");
+                assert_eq!(target_path.as_deref(), Some("pitfalls/existing.md"));
+            }
+            other => panic!("expected upsert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_reply_without_json_array() {
+        assert!(parse_ops("I could not produce operations.").is_err());
+        assert!(parse_ops("{\"op\":\"append\"}").is_err(), "bare object is not a batch");
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    use crate::extractor::signals::{Signal, SignalKind};
+    use crate::scanner::{Message, Role};
+
+    fn msg(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            text: text.to_string(),
+            timestamp_ms: 1,
+            tool_use: None,
+            tool_result: None,
+            cwd: Some("/proj".into()),
+        }
+    }
+
+    #[test]
+    fn prompt_redacts_secrets_in_transcript_and_evidence() {
+        let messages = vec![msg("my key is sk-abcDEF012345678901234567890123 ok")];
+        let signals = vec![Signal {
+            kind: SignalKind::Rejection,
+            pattern: "wrong file".into(),
+            project: Some("/proj".into()),
+            evidence: "password=hunter2 was leaked".into(),
+        }];
+        let p = build_ingest_prompt(&messages, &signals, "# idx", "# schema");
+        assert!(!p.contains("sk-abcDEF012345678901234567890123"));
+        assert!(!p.contains("hunter2"));
+        assert!(p.contains("***REDACTED***"));
+    }
+
+    #[test]
+    fn prompt_embeds_index_schema_signals_and_output_contract() {
+        let signals = vec![Signal {
+            kind: SignalKind::Rejection,
+            pattern: "wrong file".into(),
+            project: None,
+            evidence: "e".into(),
+        }];
+        let p = build_ingest_prompt(&[msg("hello")], &signals, "# THE-INDEX", "# THE-SCHEMA");
+        assert!(p.contains("THE-INDEX"));
+        assert!(p.contains("THE-SCHEMA"));
+        assert!(p.contains("rejection"), "signal kind listed");
+        assert!(p.contains("NEGATIVE"), "negative signals flagged for priority");
+        assert!(p.contains("Key Exchanges"), "compiler 5-field skeleton present");
+        assert!(p.contains("\"op\""), "structured output contract present");
+        assert!(p.contains("target_path"), "overlap protocol in contract");
+    }
+
+    #[test]
+    fn truncate_field_keeps_head_and_tail_with_marker() {
+        let long = "a".repeat(600) + &"z".repeat(600);
+        let t = truncate_field(&long, 100);
+        assert!(t.starts_with("aaaa"));
+        assert!(t.ends_with("zzzz"));
+        assert!(t.contains("[... elided ...]"));
+        let short = "short text";
+        assert_eq!(truncate_field(short, 100), short);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::extractor::signals::{persist_signals, Signal, SignalKind};
+    use crate::scanner::run::ScanItem;
+    use crate::scanner::{ClientId, Cursor, Message, Role, SessionRef, SessionState};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempfile::tempdir;
+
+    struct FakeLlm {
+        canned: String,
+        called: AtomicBool,
+    }
+    impl crate::llm::LlmClient for FakeLlm {
+        fn chat(&self, _req: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
+            self.called.store(true, Ordering::SeqCst);
+            Ok(crate::llm::ChatResponse { content: self.canned.clone() })
+        }
+    }
+
+    struct PanicLlm;
+    impl crate::llm::LlmClient for PanicLlm {
+        fn chat(&self, _req: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
+            panic!("LLM must not be called for Skip tier");
+        }
+    }
+
+    fn setup() -> (tempfile::TempDir, crate::paths::Paths, Db) {
+        let tmp = tempdir().unwrap();
+        let paths = crate::paths::Paths::new(tmp.path().to_path_buf());
+        paths.ensure_layout().unwrap();
+        (tmp, paths, Db::open_in_memory().unwrap())
+    }
+
+    fn scan_item(session_id: &str) -> ScanItem {
+        let mut advanced = Cursor::default();
+        advanced.last_byte_offset = 2048;
+        advanced.file_size = 2048;
+        advanced.mtime = 1_000;
+        ScanItem {
+            session: SessionRef {
+                client: ClientId::ClaudeCode,
+                session_id: session_id.to_string(),
+                path: std::path::PathBuf::from("/dev/null"),
+            },
+            messages: vec![Message {
+                role: Role::User,
+                text: "npm install failed with peer dep conflict".into(),
+                timestamp_ms: 1,
+                tool_use: None,
+                tool_result: None,
+                cwd: Some("/proj".into()),
+            }],
+            advanced,
+            state: SessionState::Complete,
+        }
+    }
+
+    const CANNED_OPS: &str = r###"[
+      {"op":"upsert","path":"pitfalls/npm-peer-dep.md","tier":"episodic",
+       "content":"# npm peer dep conflict\n\nUse --legacy-peer-deps.","overlap":"low"},
+      {"op":"append","path":"index.md","content":"- [npm peer dep](pitfalls/npm-peer-dep.md)"},
+      {"op":"append","path":"log.md","content":"## ingest claude_code s1 0-2048"}
+    ]"###;
+
+    #[test]
+    fn skip_tier_commits_cursor_without_llm_or_files() {
+        let (_tmp, paths, mut db) = setup();
+        let item = scan_item("s-skip");
+        ingest_session(&mut db, &paths, &PanicLlm, &item, &[], IngestTier::Skip, 1_000).unwrap();
+        let cur = cursor::load(&db, ClientId::ClaudeCode, "s-skip").unwrap();
+        assert!(cur.ingested);
+        assert_eq!(cur.last_byte_offset, 2048);
+        assert!(!paths.wiki_dir().join("index.md").exists(), "skip writes nothing");
+    }
+
+    #[test]
+    fn full_ingest_writes_pages_frontmatter_cursor_and_journal() {
+        let (_tmp, paths, mut db) = setup();
+        let llm = FakeLlm { canned: CANNED_OPS.to_string(), called: AtomicBool::new(false) };
+        let item = scan_item("s1");
+        ingest_session(&mut db, &paths, &llm, &item, &[], IngestTier::Full, 1_000).unwrap();
+        assert!(llm.called.load(Ordering::SeqCst));
+
+        let page = std::fs::read_to_string(paths.wiki_dir().join("pitfalls/npm-peer-dep.md")).unwrap();
+        assert_eq!(crate::wiki::parse_tier(&page).as_deref(), Some("episodic"));
+        assert_eq!(crate::wiki::parse_sources(&page), vec!["claude_code:s1:0-2048".to_string()]);
+        assert!(page.contains("--legacy-peer-deps"));
+
+        let index = std::fs::read_to_string(paths.wiki_dir().join("index.md")).unwrap();
+        assert!(index.contains("- [npm peer dep](pitfalls/npm-peer-dep.md)"));
+
+        let cur = cursor::load(&db, ClientId::ClaudeCode, "s1").unwrap();
+        assert!(cur.ingested);
+        assert_eq!(cur.last_byte_offset, 2048);
+
+        let op_id = journal::op_id_for_ingest(ClientId::ClaudeCode, "s1", (0, 2048));
+        let state: String = db.conn()
+            .query_row("SELECT state FROM file_ops_journal WHERE op_id=?1", [&op_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "committed");
+    }
+
+    #[test]
+    fn promoted_negative_signal_forces_procedural_pitfall_tier() {
+        let (_tmp, paths, mut db) = setup();
+        let sig = Signal {
+            kind: SignalKind::Rejection,
+            pattern: "edited wrong file".into(),
+            project: Some("/proj".into()),
+            evidence: "e".into(),
+        };
+        // Cross-session frequency >= negative_signal_promote_threshold (3).
+        for (sid, ts) in [("a", 1), ("b", 2), ("c", 3)] {
+            persist_signals(&db, ClientId::ClaudeCode, sid, &[sig.clone()], ts).unwrap();
+        }
+        let llm = FakeLlm { canned: CANNED_OPS.to_string(), called: AtomicBool::new(false) };
+        let item = scan_item("s2");
+        ingest_session(&mut db, &paths, &llm, &item, &[sig], IngestTier::Full, 1_000).unwrap();
+        let page = std::fs::read_to_string(paths.wiki_dir().join("pitfalls/npm-peer-dep.md")).unwrap();
+        assert_eq!(
+            crate::wiki::parse_tier(&page).as_deref(),
+            Some("procedural"),
+            "daemon overrides LLM's episodic tier for promoted pitfalls"
+        );
+    }
+
+    #[test]
+    fn high_overlap_updates_target_page_in_place() {
+        let (_tmp, paths, mut db) = setup();
+        crate::wiki::init_wiki(&paths).unwrap();
+        // Pre-existing page with one source.
+        let existing = crate::wiki::render_page(
+            "episodic",
+            &["codex:old:0-10".to_string()],
+            "# old body",
+        );
+        crate::wiki::atomic_write(&paths.wiki_dir().join("pitfalls/existing.md"), &existing).unwrap();
+
+        let canned = r###"[
+          {"op":"upsert","path":"pitfalls/duplicate-attempt.md","tier":"episodic",
+           "content":"# merged body with new context","overlap":"high",
+           "target_path":"pitfalls/existing.md"},
+          {"op":"append","path":"log.md","content":"## ingest high-overlap"}
+        ]"###;
+        let llm = FakeLlm { canned: canned.to_string(), called: AtomicBool::new(false) };
+        let item = scan_item("s3");
+        ingest_session(&mut db, &paths, &llm, &item, &[], IngestTier::Full, 1_000).unwrap();
+
+        assert!(
+            !paths.wiki_dir().join("pitfalls/duplicate-attempt.md").exists(),
+            "high overlap must not create a new page"
+        );
+        let page = std::fs::read_to_string(paths.wiki_dir().join("pitfalls/existing.md")).unwrap();
+        assert!(page.contains("merged body with new context"));
+        assert_eq!(
+            crate::wiki::parse_sources(&page),
+            vec!["codex:old:0-10".to_string(), "claude_code:s3:0-2048".to_string()],
+            "sources merged, original provenance preserved"
+        );
+    }
+
+    #[test]
+    fn with_default_model_fills_empty_model() {
+        struct CaptureLlm(std::sync::Mutex<String>);
+        impl crate::llm::LlmClient for CaptureLlm {
+            fn chat(&self, req: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
+                *self.0.lock().unwrap() = req.model.clone();
+                Ok(crate::llm::ChatResponse { content: "[]".into() })
+            }
+        }
+        let inner = CaptureLlm(std::sync::Mutex::new(String::new()));
+        let wrapped = WithDefaultModel { inner, model: "gpt-4o".to_string() };
+        use crate::llm::{ChatMessage, ChatRequest, LlmClient};
+        wrapped
+            .chat(&ChatRequest { model: String::new(), messages: vec![ChatMessage { role: "user".into(), content: "x".into() }] })
+            .unwrap();
+        assert_eq!(*wrapped.inner.0.lock().unwrap(), "gpt-4o");
+    }
+}

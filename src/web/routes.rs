@@ -1,0 +1,98 @@
+//! REST handler logic. Pure helpers are unit-tested; axum wiring lives in server.rs.
+use crate::paths::Paths;
+use crate::projector::safety::resolve_write_path;
+use anyhow::Result;
+
+/// Mask a key: returns "****" + last 4 chars, or all-stars if shorter than 4.
+pub fn mask_key(key: &str) -> String {
+    if key.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 4 {
+        return "*".repeat(chars.len());
+    }
+    let last4: String = chars[chars.len() - 4..].iter().collect();
+    format!("****{last4}")
+}
+
+fn confine(paths: &Paths, rel: &str) -> Result<std::path::PathBuf> {
+    resolve_write_path(&paths.wiki_dir(), rel)
+}
+
+pub fn read_wiki_page(paths: &Paths, rel: &str) -> Result<String> {
+    let p = confine(paths, rel)?;
+    Ok(std::fs::read_to_string(p)?)
+}
+
+pub fn save_wiki_page(paths: &Paths, rel: &str, body: &str) -> Result<()> {
+    let p = confine(paths, rel)?;
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::wiki::atomic_write(&p, body)?;
+    Ok(())
+}
+
+pub fn wiki_tree(paths: &Paths) -> Result<Vec<String>> {
+    let wiki = paths.wiki_dir();
+    let archive = paths.wiki_archive_dir();
+    let mut out = Vec::new();
+    let mut stack = vec![wiki.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.starts_with(&archive) {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                out.push(
+                    path.strip_prefix(&wiki)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Paths;
+    use tempfile::tempdir;
+
+    #[test]
+    fn mask_shows_last_four() {
+        assert_eq!(mask_key("sk-abcd1234"), "****1234");
+        assert_eq!(mask_key(""), "");
+    }
+
+    #[test]
+    fn wiki_page_read_write_is_path_confined() {
+        let tmp = tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        save_wiki_page(&paths, "concepts/a.md", "hello").unwrap();
+        assert_eq!(read_wiki_page(&paths, "concepts/a.md").unwrap(), "hello");
+        assert!(save_wiki_page(&paths, "../escape.md", "x").is_err());
+        assert!(read_wiki_page(&paths, "../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn wiki_tree_lists_pages() {
+        let tmp = tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        save_wiki_page(&paths, "index.md", "i").unwrap();
+        save_wiki_page(&paths, "concepts/a.md", "a").unwrap();
+        let tree = wiki_tree(&paths).unwrap();
+        assert!(tree.contains(&"index.md".to_string()));
+        assert!(tree.contains(&"concepts/a.md".to_string()));
+    }
+}

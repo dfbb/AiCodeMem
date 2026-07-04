@@ -1,0 +1,141 @@
+//! Anthropic native Messages API client. Blocking `reqwest`. Plain text only
+//! (no tools / structured output for M4).
+use crate::llm::{ChatRequest, ChatResponse, LlmClient};
+use anyhow::{anyhow, Context, Result};
+use serde_json::{json, Value};
+
+/// Pinned Anthropic API version header.
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// Anthropic requires `max_tokens`; a plain ingest reply fits well under this.
+const DEFAULT_MAX_TOKENS: u32 = 4096;
+
+pub struct AnthropicClient {
+    base_url: String,
+    api_key: String,
+    model: String,
+    http: reqwest::blocking::Client,
+}
+
+impl AnthropicClient {
+    pub fn new(base_url: String, api_key: String, model: String) -> Self {
+        let http = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(300))
+            .build()
+            .expect("build blocking reqwest client");
+        Self { base_url, api_key, model, http }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}/v1/messages", self.base_url.trim_end_matches('/'))
+    }
+}
+
+/// Build the JSON body: hoist a leading `system` message to the top-level
+/// `system` field; only user/assistant turns go in `messages`.
+pub fn build_anthropic_body(req: &ChatRequest) -> Value {
+    let mut system: Option<String> = None;
+    let mut messages: Vec<Value> = Vec::new();
+    for m in &req.messages {
+        if m.role == "system" {
+            // Concatenate multiple system messages, if any.
+            system = Some(match system {
+                Some(prev) => format!("{prev}\n{}", m.content),
+                None => m.content.clone(),
+            });
+        } else {
+            messages.push(json!({ "role": m.role, "content": m.content }));
+        }
+    }
+    let mut body = json!({
+        "model": req.model,
+        "max_tokens": DEFAULT_MAX_TOKENS,
+        "messages": messages,
+    });
+    if let Some(sys) = system {
+        body["system"] = Value::String(sys);
+    }
+    body
+}
+
+/// Join all `text` content blocks. Errors if none present (never echoes the
+/// raw body, which could carry secrets).
+pub fn parse_anthropic_response(body: &Value) -> Result<ChatResponse> {
+    let blocks = body
+        .get("content")
+        .and_then(|c| c.as_array())
+        .ok_or_else(|| anyhow!("anthropic response missing content array"))?;
+    let text = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() {
+        return Err(anyhow!("anthropic response had no text blocks"));
+    }
+    Ok(ChatResponse { content: text })
+}
+
+impl LlmClient for AnthropicClient {
+    fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+        let url = self.endpoint();
+        let resp = self
+            .http
+            .post(&url)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header("content-type", "application/json")
+            .json(&build_anthropic_body(req))
+            .send()
+            .context("anthropic request send failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(anyhow!("anthropic provider error: HTTP {}", status.as_u16()));
+        }
+        let body: Value = resp.json().context("anthropic response was not JSON")?;
+        parse_anthropic_response(&body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::{ChatMessage, ChatRequest};
+
+    #[test]
+    fn system_message_hoisted_to_top_level() {
+        let req = ChatRequest {
+            model: "claude-sonnet-4".into(),
+            messages: vec![
+                ChatMessage { role: "system".into(), content: "be terse".into() },
+                ChatMessage { role: "user".into(), content: "hi".into() },
+            ],
+        };
+        let body = build_anthropic_body(&req);
+        assert_eq!(body["model"], "claude-sonnet-4");
+        assert_eq!(body["system"], "be terse");
+        assert!(body["max_tokens"].is_number());
+        // only the user message remains in messages
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn parse_joins_text_blocks() {
+        let body = serde_json::json!({
+            "content": [
+                { "type": "text", "text": "line one" },
+                { "type": "text", "text": "line two" }
+            ]
+        });
+        let resp = parse_anthropic_response(&body).unwrap();
+        assert_eq!(resp.content, "line one\nline two");
+    }
+
+    #[test]
+    fn parse_errors_when_no_text_blocks() {
+        let body = serde_json::json!({ "content": [] });
+        assert!(parse_anthropic_response(&body).is_err());
+    }
+}

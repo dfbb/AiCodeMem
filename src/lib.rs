@@ -9,3 +9,4 @@ pub mod webtoken;
 pub mod scanner;
 pub mod extractor;
 pub mod redact;
+pub mod llm;

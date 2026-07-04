@@ -1,7 +1,11 @@
 //! Retrieval baseline: FTS5 bm25 + grep. The FTS index is derived from wiki
 //! markdown and fully rebuildable; `.archive/` is excluded everywhere.
+//! Plan 07 adds optional vector semantic search (sqlite-vec soft dep) fused
+//! with FTS5 via Reciprocal Rank Fusion (k=60).
 pub mod fts;
+pub mod fusion;
 pub mod grep;
+pub mod vector;
 
 use crate::db::Db;
 use crate::paths::Paths;
@@ -36,6 +40,29 @@ pub fn search_combined(db: &Db, paths: &Paths, query: &str, limit: usize) -> Res
     }
     hits.truncate(limit);
     Ok(hits)
+}
+
+/// Hybrid search: FTS5 + optional vector, fused with RRF.
+///
+/// When `embedder` is `None` (vector disabled, no key, privacy restriction, or
+/// any other unavailability), degrades cleanly to pure FTS5 — callers do not
+/// need to handle the distinction.
+pub fn search_hybrid(
+    db: &Db,
+    embedder: Option<&dyn vector::Embedder>,
+    rrf_k: u32,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    let fts_hits = fts::search(db, query, limit)?;
+    match embedder {
+        None => Ok(fts_hits),
+        Some(emb) => {
+            let vec_hits = vector::vector_search(db, emb, query, limit).unwrap_or_default();
+            let rankings = vec![fts_hits, vec_hits];
+            Ok(fusion::rrf_fuse(&rankings, rrf_k, limit))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -86,5 +113,19 @@ mod dispatcher_tests {
         }
         let hits = search_combined(&db, &paths, "keyword", 3).unwrap();
         assert!(hits.len() <= 3);
+    }
+}
+
+#[cfg(test)]
+mod hybrid_mod_tests {
+    use crate::db::Db;
+    use crate::retrieval::{fts, search_hybrid};
+
+    #[test]
+    fn hybrid_degrades_to_fts_when_no_embedder() {
+        let db = Db::open_in_memory().unwrap();
+        fts::index_page(&db, "a.md", "rust async tokio").unwrap();
+        let hits = search_hybrid(&db, None, 60, "rust", 10).unwrap();
+        assert_eq!(hits[0].path, "a.md");
     }
 }

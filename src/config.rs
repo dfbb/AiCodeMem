@@ -152,6 +152,9 @@ impl Settings {
 fn write_0600_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let tmp = path.with_extension("tmp");
     {
         let mut f = std::fs::OpenOptions::new()
@@ -165,6 +168,9 @@ fn write_0600_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 #[cfg(not(unix))]
 fn write_0600_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::write(path, bytes)?;
     Ok(())
 }

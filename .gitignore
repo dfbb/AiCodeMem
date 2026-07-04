@@ -28,3 +28,4 @@ model/
 
 # Vendored reference projects (read-only, for research)
 3rd/
+.superpowers/

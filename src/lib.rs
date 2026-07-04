@@ -13,3 +13,4 @@ pub mod llm;
 pub mod wiki;
 pub mod retrieval;
 pub mod decay;
+pub mod projector;

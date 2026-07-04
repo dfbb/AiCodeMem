@@ -5,3 +5,4 @@ pub mod crypto;
 pub mod db;
 pub mod config;
 pub mod logging;
+pub mod webtoken;

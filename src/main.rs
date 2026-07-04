@@ -44,8 +44,21 @@ enum WebAction {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let paths = aicodemem::paths::Paths::from_home()?;
     match cli.command {
-        Command::Status => println!("aicodemem: not yet initialized"),
+        Command::Status => {
+            paths.ensure_layout()?;
+            let _settings = aicodemem::config::Settings::load_or_default(&paths.settings_toml())?;
+            let _mk = aicodemem::crypto::MasterKey::load_or_create(&paths.master_key())?;
+            let _token = aicodemem::webtoken::load_or_create(&paths.web_token())?;
+            let _db = aicodemem::db::Db::open(&paths.db())?;
+            println!("aicodemem initialized at {}", paths.root.display());
+        }
+        Command::Web { action: WebAction::ResetKey } => {
+            paths.ensure_layout()?;
+            let token = aicodemem::webtoken::reset(&paths.web_token())?;
+            println!("New web login key: {token}");
+        }
         _ => println!("command not yet implemented"),
     }
     Ok(())

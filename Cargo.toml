@@ -35,5 +35,7 @@ serde_yaml = "0.9"
 axum = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 tower-http = { version = "0.5", features = ["fs", "set-header"] }
+tar = "0.4"
+flate2 = "1"
 
 [dev-dependencies]

@@ -137,9 +137,12 @@ async fn search(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let query = q.get("q").cloned().unwrap_or_default();
+    let limit = q.get("limit")
+        .and_then(|l| l.parse::<usize>().ok())
+        .unwrap_or(20);
     match crate::db::Db::open(&st.paths.db()) {
         Ok(db) => {
-            match crate::retrieval::search_hybrid(&db, None, st.settings.retrieval.rrf_k, &query, 20) {
+            match crate::retrieval::search_combined(&db, &st.paths, &query, limit) {
                 Ok(hits) => Json(
                     hits.into_iter()
                         .map(|h| serde_json::json!({"path": h.path, "snippet": h.snippet, "score": h.score}))
@@ -191,16 +194,14 @@ async fn scan(State(_st): State<Arc<AppState>>) -> Response {
 }
 
 async fn status(State(st): State<Arc<AppState>>) -> Response {
-    let markers = crate::db::Db::open(&st.paths.db())
-        .ok()
-        .and_then(|db| crate::lint::reeval::markers_summary(&db).ok())
-        .unwrap_or((0, 0, 0));
+    // Count wiki pages (.md files) excluding .archive/
+    let wiki_pages = crate::web::routes::wiki_tree(&st.paths)
+        .unwrap_or_default()
+        .len();
     Json(serde_json::json!({
-        "reeval": {
-            "improved": markers.0,
-            "unchanged": markers.1,
-            "regressed": markers.2
-        }
+        "initialized": true,
+        "wiki_pages": wiki_pages,
+        "version": env!("CARGO_PKG_VERSION")
     }))
     .into_response()
 }

@@ -79,9 +79,21 @@ fn unique_dest(dest: std::path::PathBuf, now_ms: i64) -> std::path::PathBuf {
     if !dest.exists() {
         return dest;
     }
-    let stem = dest.file_stem().unwrap().to_string_lossy().into_owned();
+    let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("md");
-    dest.with_file_name(format!("{stem}.{now_ms}.{ext}"))
+    let mut i = 0u32;
+    loop {
+        let name = if i == 0 {
+            format!("{stem}.{now_ms}.{ext}")
+        } else {
+            format!("{stem}.{now_ms}.{i}.{ext}")
+        };
+        let candidate = dest.with_file_name(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        i += 1;
+    }
 }
 
 fn purge_archive(archive: &std::path::Path, cutoff_ms: i64) -> Result<usize> {

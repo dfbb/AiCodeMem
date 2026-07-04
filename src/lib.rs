@@ -7,3 +7,4 @@ pub mod config;
 pub mod logging;
 pub mod webtoken;
 pub mod scanner;
+pub mod extractor;

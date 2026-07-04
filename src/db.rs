@@ -1,0 +1,83 @@
+//! SQLite handle: opens in WAL mode, foreign keys on, applies the v1 schema.
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+use std::path::Path;
+
+pub const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_SQL: &str = include_str!("db/schema.sql");
+
+pub struct Db {
+    conn: Connection,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(SCHEMA_SQL).context("apply schema")?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
+            [SCHEMA_VERSION.to_string()],
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn conn(&self) -> &Connection { &self.conn }
+    pub fn conn_mut(&mut self) -> &mut Connection { &mut self.conn }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_creates_all_tables() {
+        let db = Db::open_in_memory().unwrap();
+        let names: Vec<String> = db
+            .conn()
+            .prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for t in [
+            "scan_cursors", "signals", "file_ops_journal",
+            "page_embeddings", "projections", "reeval", "meta",
+        ] {
+            assert!(names.iter().any(|n| n == t), "missing table {t}");
+        }
+    }
+
+    #[test]
+    fn fts_table_exists_and_queryable() {
+        let db = Db::open_in_memory().unwrap();
+        db.conn()
+            .execute("INSERT INTO pages_fts(path, body) VALUES ('p.md', 'hello world')", [])
+            .unwrap();
+        let n: i64 = db
+            .conn()
+            .query_row("SELECT count(*) FROM pages_fts WHERE pages_fts MATCH 'hello'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn schema_version_recorded() {
+        let db = Db::open_in_memory().unwrap();
+        let v: i64 = db
+            .conn()
+            .query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+    }
+}

@@ -1,0 +1,74 @@
+-- aicodemem SQLite schema v1. Derived/runtime metadata only; the wiki markdown is the source of truth.
+
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- M2: per-session incremental scan cursors.
+CREATE TABLE IF NOT EXISTS scan_cursors (
+  client_id        TEXT NOT NULL,           -- claude_code | codex | opencode
+  session_id       TEXT NOT NULL,
+  mtime            INTEGER,                 -- JSONL change-detection
+  file_size        INTEGER,                 -- JSONL change-detection
+  last_byte_offset INTEGER DEFAULT 0,       -- JSONL ingest anchor
+  last_rowid       INTEGER DEFAULT 0,       -- SQLite ingest anchor (opencode = session_message.seq)
+  session_cwd      TEXT,                    -- Codex-only cached session cwd
+  state            TEXT NOT NULL DEFAULT 'in_progress',  -- in_progress | complete
+  last_scanned_at  INTEGER,                 -- ms
+  ingested         INTEGER NOT NULL DEFAULT 0,           -- 0|1
+  PRIMARY KEY (client_id, session_id)
+);
+
+-- M3: heuristic + negative signals, aggregated cross-session.
+CREATE TABLE IF NOT EXISTS signals (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  client_id    TEXT NOT NULL,
+  session_id   TEXT NOT NULL,
+  kind         TEXT NOT NULL,   -- repeated_command|error_then_fix|retry_storm|rejection|interrupt|clarification
+  pattern      TEXT NOT NULL,   -- normalized pattern key (for cross-session frequency)
+  project      TEXT,            -- cwd-derived project, nullable
+  evidence     TEXT,            -- JSON: context before/after, no raw secrets
+  created_at   INTEGER NOT NULL -- ms
+);
+CREATE INDEX IF NOT EXISTS signals_pattern_idx ON signals (kind, pattern, project);
+
+-- M5/M11: crash-consistent file-op journal (shared by ingest + lint).
+CREATE TABLE IF NOT EXISTS file_ops_journal (
+  op_id      TEXT PRIMARY KEY,     -- deterministic hash (ingest) or lint+ts+hash
+  source     TEXT NOT NULL,        -- ingest | lint
+  ops_json   TEXT NOT NULL,        -- full op list
+  state      TEXT NOT NULL DEFAULT 'pending',  -- pending | committed
+  created_at INTEGER NOT NULL      -- ms
+);
+
+-- M8: optional vector embeddings (sqlite-vec is loaded at runtime, soft dep).
+CREATE TABLE IF NOT EXISTS page_embeddings (
+  page_id   TEXT PRIMARY KEY,   -- wiki relative path
+  vector    BLOB NOT NULL,      -- f32 little-endian
+  provider  TEXT NOT NULL,
+  model     TEXT NOT NULL,
+  dim       INTEGER NOT NULL
+);
+
+-- M10: projection manifest for idempotency + reclamation.
+CREATE TABLE IF NOT EXISTS projections (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  client_id      TEXT NOT NULL,
+  project        TEXT,             -- null = global
+  target_file    TEXT NOT NULL,
+  content_hash   TEXT NOT NULL,
+  signal_pattern TEXT,             -- for improvement re-eval
+  projected_at   INTEGER NOT NULL  -- ms
+);
+CREATE INDEX IF NOT EXISTS projections_target_idx ON projections (target_file);
+
+-- M11: improvement re-eval markers (not written into wiki body).
+CREATE TABLE IF NOT EXISTS reeval (
+  page_path   TEXT PRIMARY KEY,
+  marker      TEXT NOT NULL,   -- improved | unchanged | regressed
+  evaluated_at INTEGER NOT NULL
+);
+
+-- M7: FTS5 full-text index over wiki pages (derived; rebuildable).
+CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(path, body);

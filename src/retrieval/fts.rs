@@ -99,8 +99,9 @@ pub fn search(db: &Db, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
          ORDER BY rank
          LIMIT ?2",
     )?;
+    // FTS5 rank is negative (BM25 convention); -rank gives a positive relevance score
     let hits = stmt
-        .query_map([fts_query.as_str(), &limit.to_string()], |row| {
+        .query_map(rusqlite::params![fts_query, limit as i64], |row| {
             Ok(SearchHit {
                 path: row.get(0)?,
                 snippet: row.get(1)?,
@@ -182,6 +183,8 @@ mod index_tests {
         let paths = Paths::new(tmp.path().join(".aicodemem"));
         paths.ensure_layout().unwrap();
         std::fs::write(paths.wiki_dir().join("p.md"), "hello world").unwrap();
+        std::fs::create_dir_all(paths.wiki_dir().join("sub")).unwrap();
+        std::fs::write(paths.wiki_dir().join("sub/b.md"), "sub content").unwrap();
         std::fs::write(
             paths.wiki_archive_dir().join("archived.md"),
             "should be excluded",
@@ -189,12 +192,12 @@ mod index_tests {
         .unwrap();
         let db = Db::open_in_memory().unwrap();
         let n = reindex_all(&db, &paths).unwrap();
-        assert_eq!(n, 1, "archive excluded from reindex");
+        assert_eq!(n, 2, "subdirectory files included; archive excluded from reindex");
         let count: i64 = db
             .conn()
             .query_row("SELECT count(*) FROM pages_fts", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
     }
 
     #[test]

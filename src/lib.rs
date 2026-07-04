@@ -11,3 +11,4 @@ pub mod extractor;
 pub mod redact;
 pub mod llm;
 pub mod wiki;
+pub mod retrieval;

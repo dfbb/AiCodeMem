@@ -5,6 +5,7 @@ pub mod cursor;
 pub mod quiet;
 pub mod claude_code;
 pub mod codex;
+pub mod run;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ClientId { ClaudeCode, Codex, OpenCode }

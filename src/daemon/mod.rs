@@ -196,52 +196,57 @@ pub async fn run_daemon(paths: Paths, settings: Settings, _foreground: bool) -> 
     let mk = MasterKey::load_or_create(&paths.master_key())?;
     crate::wiki::init_wiki(&paths)?;
 
-    // Web server on its own task.
+    let runtime = crate::web::WebRuntime::new(settings);
+
+    // Web server on its own task, sharing the runtime handle.
     {
         let wp = Paths::new(paths.root.clone());
-        let ws = settings.clone();
+        let rt = runtime.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::web::server::serve(wp, ws).await {
+            if let Err(e) = crate::web::server::serve(wp, rt).await {
                 tracing::error!("web server stopped: {e}");
             }
         });
     }
 
-    let interval = Duration::from_secs(settings.scan.interval_secs.max(1));
     loop {
-        // now_ms injected from the real clock here only (top of the loop).
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        // run_once / run_lint_pass are synchronous and call blocking reqwest
-        // internally — they must not run on the async runtime's core threads.
+        let interval = Duration::from_secs(
+            runtime.settings_snapshot().scan.interval_secs.max(1));
+
+        runtime.scan_in_progress.store(true, std::sync::atomic::Ordering::SeqCst);
         let pass = {
             let paths = Paths::new(paths.root.clone());
-            let settings = settings.clone();
+            let settings = runtime.settings_snapshot(); // per-round snapshot
             let mk = mk.clone();
             tokio::task::spawn_blocking(move || {
                 let scan = run_once(&paths, &settings, &mk, now_ms);
-                // Interval-gated lint pass (plan 10); the gate is persisted in
-                // `meta` inside run_lint_pass so restarts don't retrigger it.
                 let lint = run_lint_pass(&paths, &settings, &mk, now_ms);
                 (scan, lint)
             })
             .await
         };
+        runtime.scan_in_progress.store(false, std::sync::atomic::Ordering::SeqCst);
         match pass {
             Ok((scan, lint)) => {
                 match scan {
                     Ok(s) => tracing::info!("scan pass: {} sessions, {} ingested", s.sessions, s.ingested),
                     Err(e) => tracing::error!("scan pass failed: {e}"),
                 }
-                if let Err(e) = lint {
-                    tracing::error!("lint pass failed: {e}");
-                }
+                if let Err(e) = lint { tracing::error!("lint pass failed: {e}"); }
             }
             Err(e) => tracing::error!("scan task panicked: {e}"),
         }
-        tokio::time::sleep(interval).await;
+        // Wake on interval OR manual trigger, whichever first.
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = runtime.scan_notify.notified() => {
+                tracing::info!("manual scan trigger received");
+            }
+        }
     }
 }
 

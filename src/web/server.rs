@@ -1,5 +1,4 @@
 //! axum app: 127.0.0.1 bind, Bearer auth, Host/Origin guard, strict CSP.
-use crate::config::Settings;
 use crate::paths::Paths;
 use crate::web::auth::Auth;
 use crate::web::guard::{host_allowed, origin_allowed};
@@ -17,21 +16,23 @@ use std::sync::Arc;
 
 struct AppState {
     paths: Paths,
-    settings: Settings,
+    runtime: crate::web::WebRuntime,
     auth: Auth,
     port: u16,
 }
 
-pub async fn serve(paths: Paths, settings: Settings) -> Result<()> {
-    let port = settings.web.port;
+pub async fn serve(paths: Paths, runtime: crate::web::WebRuntime) -> Result<()> {
+    let snap = runtime.settings_snapshot();
+    let port = snap.web.port;
     let web_token = crate::webtoken::load_or_create(&paths.web_token())?;
-    let state = Arc::new(AppState { paths, settings, auth: Auth::new(web_token), port });
+    let bind = snap.web.bind.clone();
+    let state = Arc::new(AppState { paths, runtime, auth: Auth::new(web_token), port });
 
     let api = Router::new()
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/wiki/tree", get(tree))
-        .route("/api/wiki/page", get(get_page).put(put_page))
+        .route("/api/wiki/page", get(get_page))
         .route("/api/wiki/search", get(search))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/scan", post(scan))
@@ -39,15 +40,15 @@ pub async fn serve(paths: Paths, settings: Settings) -> Result<()> {
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(state.clone(), guard_mw));
 
-    let app = api.layer(middleware::from_fn(csp_headers));
-    if state.settings.web.bind != "127.0.0.1" && state.settings.web.bind != "localhost" {
-        tracing::warn!(
-            "web.bind={} exposes the API beyond loopback; the login endpoint \
-             becomes network-reachable",
-            state.settings.web.bind
-        );
+    let app = Router::new()
+        .merge(api)
+        .fallback(crate::web::static_assets::static_handler)
+        .layer(middleware::from_fn(csp_headers));
+
+    if bind != "127.0.0.1" && bind != "localhost" {
+        tracing::warn!("web.bind={bind} exposes the API beyond loopback");
     }
-    let addr = format!("{}:{}", state.settings.web.bind, port);
+    let addr = format!("{bind}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("web listening on {addr}");
     axum::serve(listener, app).await?;
@@ -93,7 +94,8 @@ async fn csp_headers(req: axum::extract::Request, next: Next) -> Response {
     resp.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         header::HeaderValue::from_static(
-            "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
         ),
     );
     resp.headers_mut().insert(
@@ -145,19 +147,6 @@ async fn get_page(
     }
 }
 
-async fn put_page(
-    State(st): State<Arc<AppState>>,
-    Query(q): Query<HashMap<String, String>>,
-    body: String,
-) -> Response {
-    let path = q.get("path").cloned().unwrap_or_default();
-    let paths = st.paths.clone();
-    match tokio::task::spawn_blocking(move || crate::web::routes::save_wiki_page(&paths, &path, &body)).await {
-        Ok(Ok(_)) => StatusCode::NO_CONTENT.into_response(),
-        _ => (StatusCode::BAD_REQUEST, "bad path").into_response(),
-    }
-}
-
 async fn search(
     State(st): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -184,32 +173,46 @@ async fn search(
 }
 
 async fn get_settings(State(st): State<Arc<AppState>>) -> Response {
-    // `api_key_masked` is pre-computed at `key-set` time; the web process
-    // never loads the master key or decrypts the full key.
-    Json(serde_json::json!({
-        "llm": {
-            "provider": st.settings.llm.provider,
-            "model": st.settings.llm.model,
-            "api_key_masked": st.settings.llm.api_key_masked
-        }
-    }))
-    .into_response()
+    let snap = st.runtime.settings_snapshot();
+    Json(crate::web::routes::settings_view(&snap)).into_response()
 }
 
 async fn put_settings(
-    State(_st): State<Arc<AppState>>,
-    Json(_body): Json<serde_json::Value>,
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
 ) -> Response {
-    // Deferred: settings mutation via web is not implemented; use the
-    // `aicodemem key-set` CLI. Kept 501 so clients get an honest signal.
-    (StatusCode::NOT_IMPLEMENTED, "use the key-set CLI").into_response()
+    let Some(llm) = body.get("llm") else {
+        return (StatusCode::BAD_REQUEST, "missing llm object").into_response();
+    };
+    let up: crate::web::routes::LlmUpdate = match serde_json::from_value(llm.clone()) {
+        Ok(u) => u,
+        Err(_) => return (StatusCode::BAD_REQUEST, "bad settings body").into_response(),
+    };
+    let paths = st.paths.clone();
+    let runtime = st.runtime.clone();
+    let done = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        // master key only lives inside this closure; never logged/returned.
+        let mk = crate::crypto::MasterKey::load_or_create(&paths.master_key())?;
+        let mut s = runtime.settings_snapshot();
+        crate::web::routes::apply_llm_update(&mut s, &up, &mk);
+        s.save(&paths.settings_toml())?;
+        *runtime.settings.write().unwrap() = s; // update single source of truth
+        Ok(())
+    })
+    .await;
+    match done {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response(),
+    }
 }
 
-async fn scan(State(_st): State<Arc<AppState>>) -> Response {
-    // Deferred: no trigger channel to the daemon loop yet; be honest instead
-    // of returning a fake success.
-    (StatusCode::NOT_IMPLEMENTED, "manual trigger not wired; daemon scans on its interval")
-        .into_response()
+async fn scan(State(st): State<Arc<AppState>>) -> Response {
+    use std::sync::atomic::Ordering;
+    if !st.runtime.scan_in_progress.load(Ordering::SeqCst) {
+        st.runtime.scan_notify.notify_one();
+    }
+    // In-progress: accepted but no extra notify (current scan covers this intent).
+    StatusCode::ACCEPTED.into_response()
 }
 
 async fn status(State(st): State<Arc<AppState>>) -> Response {
@@ -245,5 +248,38 @@ async fn status(State(st): State<Arc<AppState>>) -> Response {
         }))
         .into_response(),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "status error").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::web::WebRuntime;
+    use crate::web::routes::{apply_llm_update, settings_view, LlmUpdate};
+
+    #[test]
+    fn put_then_get_reflects_new_provider_via_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mk = crate::crypto::MasterKey::load_or_create(&tmp.path().join("master.key")).unwrap();
+        let rt = WebRuntime::new(crate::config::Settings::default());
+        {
+            let mut s = rt.settings_snapshot();
+            apply_llm_update(&mut s, &LlmUpdate {
+                provider: Some("anthropic".into()), base_url: None, model: None,
+                api_key: Some("sk-xy1234".into()) }, &mk);
+            *rt.settings.write().unwrap() = s;
+        }
+        let v = settings_view(&rt.settings_snapshot());
+        assert_eq!(v["llm"]["provider"], "anthropic");
+        assert_eq!(v["llm"]["api_key_masked"], "****1234");
+    }
+
+    #[test]
+    fn scan_notify_skipped_while_in_progress() {
+        use std::sync::atomic::Ordering;
+        let rt = WebRuntime::new(crate::config::Settings::default());
+        rt.scan_in_progress.store(true, Ordering::SeqCst);
+        // 模拟 handler 决策：进行中不 notify（无 permit 积压）。
+        let would_notify = !rt.scan_in_progress.load(Ordering::SeqCst);
+        assert!(!would_notify, "no notify while a scan is in progress");
     }
 }

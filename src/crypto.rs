@@ -15,6 +15,7 @@ pub struct MasterKey([u8; 32]);
 impl MasterKey {
     pub fn load_or_create(path: &Path) -> Result<Self> {
         if path.exists() {
+            ensure_private_file(path)?;
             let bytes = std::fs::read(path).with_context(|| "read master.key")?;
             let arr: [u8; 32] = bytes
                 .as_slice()
@@ -62,6 +63,30 @@ pub fn encrypt_api_key(mk: &MasterKey, key: &str, field: &str) -> String {
 pub fn decrypt_api_key(mk: &MasterKey, enc: &str, field: &str) -> Result<String> {
     let bytes = mk.decrypt(enc, field.as_bytes())?;
     String::from_utf8(bytes).context("decrypted api key is not valid UTF-8")
+}
+
+/// Refuse to load a secret file that is group/world accessible — a copied or
+/// restored key with loose permissions silently defeats the 0600 create path.
+#[cfg(unix)]
+pub fn ensure_private_file(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(anyhow!(
+            "{} is group/world accessible (mode {:03o}); fix with: chmod 600 {}",
+            path.display(),
+            mode & 0o777,
+            path.display()
+        ));
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+pub fn ensure_private_file(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -134,6 +159,12 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+
+            // A key file that became group/world readable must be refused.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(MasterKey::load_or_create(&path).is_err(), "loose perms rejected");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(MasterKey::load_or_create(&path).is_ok());
         }
     }
 }

@@ -4,6 +4,7 @@ use std::path::Path;
 
 pub fn load_or_create(path: &Path) -> Result<String> {
     if path.exists() {
+        crate::crypto::ensure_private_file(path)?;
         return Ok(std::fs::read_to_string(path).context("read web.token")?.trim().to_string());
     }
     generate_and_write(path)

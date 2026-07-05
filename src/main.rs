@@ -27,7 +27,7 @@ enum Command {
         #[arg(long)]
         no_backup: bool,
         /// Real-machine dry run: read real history via <config.toml>, but write
-        /// db/wiki/logs/projections under /tmp/aicodemem_test only. Never touches
+        /// db/wiki/logs/projections under ~/.aicodemem-test only. Never touches
         /// ~/.aicodemem or real ~/.claude/CLAUDE.md etc.
         #[arg(long, value_name = "CONFIG")]
         testrun: Option<std::path::PathBuf>,
@@ -81,15 +81,26 @@ fn confirm_reset(yes: bool) -> anyhow::Result<()> {
 }
 
 /// Real-machine dry run. Reads real client history via `from_home()` readers,
-/// but confines ALL writes to a fixed sandbox root (`/tmp/aicodemem_test`):
+/// but confines ALL writes to a fixed sandbox root (`~/.aicodemem-test`):
 /// db, wiki, logs, master key, and projections. The real `~/.aicodemem` and
 /// real per-client global files are never touched.
+///
+/// The sandbox lives under $HOME, not /tmp: a fixed path in the world-writable
+/// /tmp could be pre-created as a symlink by another local user, redirecting
+/// the master key and session-derived data to a location they control.
 fn run_testrun(config_path: &std::path::Path, color: &aicodemem::logging::ColorPolicy) -> anyhow::Result<()> {
     use aicodemem::config::Settings;
     use aicodemem::crypto::MasterKey;
     use aicodemem::logging::LogLevel;
+    use anyhow::Context;
 
-    let sandbox = std::path::PathBuf::from("/tmp/aicodemem_test");
+    let home = std::env::var("HOME").context("HOME not set")?;
+    let sandbox = std::path::PathBuf::from(home).join(".aicodemem-test");
+    if let Ok(md) = std::fs::symlink_metadata(&sandbox) {
+        if md.file_type().is_symlink() {
+            anyhow::bail!("sandbox {} is a symlink — refusing to write through it", sandbox.display());
+        }
+    }
     let paths = aicodemem::paths::Paths::new(sandbox.clone());
     paths.ensure_layout()?;
     // Projection sandbox mirrors real per-client dirs under paths.root/projected.

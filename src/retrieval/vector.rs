@@ -96,18 +96,23 @@ pub fn load_embeddings_matching(db: &Db, active_dim: u32) -> Result<Vec<(String,
 // sqlite-vec soft loader (Task 1 + 4)
 // ---------------------------------------------------------------------------
 
-/// Best-effort load of the sqlite-vec extension ("vec0"). Never fatal: any
-/// failure (feature missing, library absent) returns false and the caller
-/// stays on the in-Rust cosine scan.
+/// Best-effort load of the sqlite-vec extension from an explicit ABSOLUTE
+/// path. Never fatal: any failure (relative path, feature missing, library
+/// absent) returns false and the caller stays on the in-Rust cosine scan.
+/// A bare name ("vec0") is rejected — it would resolve through the system
+/// library search path, where a planted library means code execution.
 ///
-/// SAFETY: loading a well-known extension by name; the guard re-disables
+/// SAFETY: loading only a caller-pinned absolute path; the guard re-disables
 /// extension loading on drop. Failure is expected and handled.
-pub fn try_load_sqlite_vec(conn: &rusqlite::Connection) -> bool {
+pub fn try_load_sqlite_vec(conn: &rusqlite::Connection, ext_path: &std::path::Path) -> bool {
+    if !ext_path.is_absolute() {
+        return false;
+    }
     unsafe {
         let Ok(_guard) = rusqlite::LoadExtensionGuard::new(conn) else {
             return false;
         };
-        conn.load_extension("vec0", None::<&str>).is_ok()
+        conn.load_extension(ext_path, None::<&str>).is_ok()
     }
 }
 

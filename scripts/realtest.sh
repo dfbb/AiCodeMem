@@ -2,7 +2,7 @@
 # realtest.sh — 真机试运行 aicodemem 的一次扫描。
 #
 # 读取真实机器上的 AI 客户端历史（~/.claude、~/.codex、opencode），
-# 但所有输出（db / wiki / logs / 投影文件）只写入 /tmp/aicodemem_test，
+# 但所有输出（db / wiki / logs / 投影文件）只写入 ~/.aicodemem-test，
 # 绝不修改真实的 ~/.aicodemem 或 ~/.claude/CLAUDE.md 等文件。
 #
 # 依赖环境变量：OPENROUTER_API_KEY
@@ -15,7 +15,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONFIG="$SCRIPT_DIR/testconfig.toml"
-SANDBOX="/tmp/aicodemem_test"
+SANDBOX="$HOME/.aicodemem-test"
 
 # ── 环境检查 ────────────────────────────────────────────────────────────────
 if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then

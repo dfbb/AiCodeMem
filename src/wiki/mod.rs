@@ -156,6 +156,16 @@ pub fn validate_wiki_path(wiki_dir: &Path, rel: &str) -> Result<PathBuf> {
             other => bail!("non-normal path component in wiki path: {other:?}"),
         }
     }
+    // LLM-supplied ops may only touch markdown pages, and never the archive:
+    // `.archive/` holds swept-out pages whose integrity the forget-sweep owns.
+    if rel_path.extension().and_then(|e| e.to_str()) != Some("md") {
+        bail!("wiki path must end in .md: {rel}");
+    }
+    if rel_path.components().next()
+        == Some(Component::Normal(std::ffi::OsStr::new(".archive")))
+    {
+        bail!("wiki path may not target .archive/: {rel}");
+    }
 
     let abs = wiki_dir.join(rel_path);
 
@@ -438,6 +448,8 @@ mod fileop_tests {
         assert!(validate_wiki_path(&wiki, "a/../../escape.md").is_err());
         assert!(validate_wiki_path(&wiki, "/etc/passwd").is_err());
         assert!(validate_wiki_path(&wiki, "").is_err());
+        assert!(validate_wiki_path(&wiki, "page.txt").is_err(), "non-.md rejected");
+        assert!(validate_wiki_path(&wiki, ".archive/old.md").is_err(), "archive off-limits");
     }
 
     #[test]

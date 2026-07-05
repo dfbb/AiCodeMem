@@ -1,6 +1,6 @@
 # aicodemem 真机试运行配置 (scan --testrun)
 #
-# 读取真实机器历史,但所有输出仅写入 /tmp/aicodemem_test，不改动真实目录。
+# 读取真实机器历史,但所有输出仅写入 ~/.aicodemem-test，不改动真实目录。
 # API key 由 realtest.sh 从环境变量 $OPENROUTER_API_KEY 注入并加密，此处留空。
 
 [llm]

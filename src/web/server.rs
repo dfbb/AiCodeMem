@@ -29,6 +29,7 @@ pub async fn serve(paths: Paths, settings: Settings) -> Result<()> {
 
     let api = Router::new()
         .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
         .route("/api/wiki/tree", get(tree))
         .route("/api/wiki/page", get(get_page).put(put_page))
         .route("/api/wiki/search", get(search))
@@ -39,6 +40,13 @@ pub async fn serve(paths: Paths, settings: Settings) -> Result<()> {
         .layer(middleware::from_fn_with_state(state.clone(), guard_mw));
 
     let app = api.layer(middleware::from_fn(csp_headers));
+    if state.settings.web.bind != "127.0.0.1" && state.settings.web.bind != "localhost" {
+        tracing::warn!(
+            "web.bind={} exposes the API beyond loopback; the login endpoint \
+             becomes network-reachable",
+            state.settings.web.bind
+        );
+    }
     let addr = format!("{}:{}", state.settings.web.bind, port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("web listening on {addr}");
@@ -88,6 +96,10 @@ async fn csp_headers(req: axum::extract::Request, next: Next) -> Response {
             "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
         ),
     );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
     resp
 }
 
@@ -100,6 +112,17 @@ async fn login(
         Some(token) => Json(serde_json::json!({ "token": token })).into_response(),
         None => (StatusCode::UNAUTHORIZED, "bad key").into_response(),
     }
+}
+
+async fn logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    // guard_mw already verified the token; here we just revoke it.
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    st.auth.logout(token);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn tree(State(st): State<Arc<AppState>>) -> Response {

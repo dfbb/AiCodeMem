@@ -52,6 +52,14 @@ pub fn apply_ops(paths: &Paths, op_id: &str, ops: &[FileOp]) -> Result<()> {
             FileOp::Upsert { path, .. } => path.as_str(),
             FileOp::Append { path, .. } => path.as_str(),
         };
+        // Root special pages are append-only for LLM ops: an Upsert would
+        // silently wipe the master index / log / schema the whole wiki
+        // navigates by. (The ingest prompt only ever asks for appends here.)
+        if matches!(op, FileOp::Upsert { .. })
+            && matches!(rel, "index.md" | "log.md" | "schema.md")
+        {
+            anyhow::bail!("op[{idx}] may not overwrite reserved page {rel}; use append");
+        }
         let abs = validate_wiki_path(&wiki, rel)
             .with_context(|| format!("validate path for op[{idx}]: {rel}"))?;
         resolved.push((idx, op, abs));
@@ -395,5 +403,23 @@ mod tests {
         let index = std::fs::read_to_string(paths.wiki_dir().join("index.md")).unwrap();
         assert_eq!(index.matches("- [p](pitfalls/p.md)").count(), 1);
         assert_eq!(journal_state(&db, "op-3").as_deref(), Some("committed"));
+    }
+
+    #[test]
+    fn upsert_to_reserved_root_pages_is_rejected() {
+        let (_tmp, paths, _db) = setup();
+        for page in ["index.md", "log.md", "schema.md"] {
+            let ops = vec![FileOp::Upsert {
+                path: page.into(),
+                tier: "episodic".into(),
+                content: "wiped".into(),
+                overlap: "low".into(),
+                target_path: None,
+            }];
+            assert!(apply_ops(&paths, "op-x", &ops).is_err(), "{page} must not be upsertable");
+        }
+        // Appends to the same pages stay allowed (the ingest protocol needs them).
+        let ops = vec![FileOp::Append { path: "index.md".into(), content: "- line".into() }];
+        apply_ops(&paths, "op-y", &ops).unwrap();
     }
 }

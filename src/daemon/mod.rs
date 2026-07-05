@@ -48,9 +48,6 @@ fn run_once_inner(
     let items = scan_jsonl_once(&db, &readers, settings.scan.quiet_period_secs, now_ms)?;
     let sessions = items.len();
     let mut ingested = 0;
-    // First negative-signal pattern seen this pass, linked to the projection
-    // row so plan 10's re-eval can compare before/after frequency.
-    let mut projection_signal: Option<String> = None;
 
     for item in &items {
         let signals = detect_signals(&item.messages, &settings.extract);
@@ -58,6 +55,14 @@ fn run_once_inner(
         // is visible to should_promote. INSERT OR IGNORE => retry never double-counts.
         crate::extractor::signals::persist_signals(
             &db, item.session.client, &item.session.session_id, &signals, now_ms)?;
+        // 采集活跃项目：从会话消息的 cwd 向父级找项目根。
+        for m in &item.messages {
+            if let Some(cwd) = &m.cwd {
+                if let Some((root, kind)) = crate::projector::active::find_project_root(std::path::Path::new(cwd)) {
+                    crate::projector::active::record_active_project(&db, &root, kind, now_ms)?;
+                }
+            }
+        }
         let mut has_high_freq_negative = false;
         for s in signals.iter().filter(|s| s.kind.is_negative()) {
             if should_promote(&db, s.kind, &s.pattern, s.project.as_deref(), &settings.extract)? {
@@ -78,27 +83,25 @@ fn run_once_inner(
                 continue;
             }
             ingested += 1;
-            if projection_signal.is_none() {
-                projection_signal = signals.iter().find(|s| s.kind.is_negative()).map(|s| s.pattern.clone());
-            }
         }
         // No LLM configured: leave the anchor unadvanced; the session is
         // retried on a later pass once the LLM is available.
     }
 
-    // Run projections once per pass (not per session): project the wiki index
-    // to the global per-client targets. Idempotent via content hash.
-    if ingested > 0 {
+    // 投影 pass：全局 digest + 项目投影 + 超期回收。stale reclaim / reconcile 每轮都做；
+    // LLM 提炼/浓缩受 projection_interval_secs 门控。
+    {
         let home = projection_home.clone()
             .or_else(|| std::env::var("HOME").ok().map(std::path::PathBuf::from));
         if let Some(home) = home {
-            let body = std::fs::read_to_string(paths.wiki_dir().join("index.md"))
-                .unwrap_or_default();
-            if let Err(e) = crate::projector::run_projections(
-                &db, &home, &body, projection_signal.as_deref(), now_ms,
-            ) {
-                tracing::warn!("run_projections failed: {e}");
+            let gate_open = interval_elapsed(&db, "last_projection_ms",
+                settings.projector.projection_interval_secs, now_ms)?;
+            if let Err(e) = crate::projector::run_projection_pass(
+                &db, paths, &home, llm.map(|l| l as &dyn LlmClient),
+                &settings.projector, gate_open, now_ms) {
+                tracing::warn!("projection pass failed: {e}");
             }
+            if gate_open { set_meta_ms(&db, "last_projection_ms", now_ms)?; }
         }
     }
 
@@ -455,5 +458,32 @@ mod tests {
             vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))],
             Some(&FakeLlm));
         assert!(r.is_ok(), "current session persist-before-tiering makes freq reach threshold: {:?}", r.err());
+    }
+
+    #[test]
+    fn scan_collects_active_project_from_cwd() {
+        let tmp = tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        let mk = MasterKey::load_or_create(&paths.master_key()).unwrap();
+        // 造一个真实项目根，会话 cwd 指向其子目录。
+        let proj = tmp.path().join("myproj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]").unwrap();
+        let croot = tmp.path().join("claude/projects/-p");
+        std::fs::create_dir_all(&croot).unwrap();
+        let mut f = std::fs::File::create(croot.join("s.jsonl")).unwrap();
+        let cwd = proj.join("src");
+        writeln!(f, r#"{{"type":"user","sessionId":"s","timestamp":"2020-01-01T00:00:00Z","cwd":"{}","message":{{"role":"user","content":"hi"}}}}"#, cwd.display()).unwrap();
+        let settings = Settings::default();
+        run_once_with(&paths, &settings, &mk, 9_000_000_000_000,
+            vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))],
+            Some(&FakeLlm)).unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        let root: String = db.conn().query_row(
+            "SELECT root FROM active_projects LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(std::path::PathBuf::from(root), std::fs::canonicalize(&proj).unwrap(),
+            "cwd subdir walked up to project root");
     }
 }

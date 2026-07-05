@@ -152,134 +152,9 @@ fn record_projection(
     Ok(())
 }
 
-/// True if the LATEST projection to this target holds this exact content hash.
-/// Compares only the most recent row: reverting to an older body is a change.
-fn already_projected(db: &Db, target: &Path, hash: &str) -> Result<bool> {
-    use rusqlite::OptionalExtension;
-    let latest: Option<String> = db
-        .conn()
-        .query_row(
-            "SELECT content_hash FROM projections \
-             WHERE target_file=?1 ORDER BY id DESC LIMIT 1",
-            params![target.to_string_lossy().as_ref()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(latest.as_deref() == Some(hash))
-}
-
 // ---------------------------------------------------------------------------
 // Public projection functions
 // ---------------------------------------------------------------------------
-
-/// Project `body` to a global target (standalone file + import file).
-/// Returns `true` if files were written, `false` if content was unchanged
-/// (idempotent skip).
-pub fn project_global(
-    db: &Db,
-    target: &GlobalTarget,
-    body: &str,
-    signal_pattern: Option<&str>,
-    now_ms: i64,
-) -> Result<bool> {
-    let hash = content_hash(body);
-    if already_projected(db, &target.standalone, &hash)? {
-        return Ok(false);
-    }
-
-    // Standalone file: entirely owned — but refuse to overwrite a user's own
-    // file of the same name that lacks our marker (same rule as project mode).
-    if target.standalone.exists() {
-        let cur = std::fs::read_to_string(&target.standalone)?;
-        if !cur.is_empty() && !block::has_managed_block(&cur) {
-            anyhow::bail!(
-                "refusing to overwrite user-authored {}",
-                target.standalone.display()
-            );
-        }
-    }
-    let standalone_content = block::write_managed_block(None, &fence_body(body))?;
-    atomic_write(&target.standalone, &standalone_content)?;
-
-    // Import file: managed block containing a `@filename` import directive.
-    let import_name = target
-        .standalone
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("standalone path has no file name"))?
-        .to_string_lossy();
-    let import_body = format!("@{import_name}");
-    let existing = std::fs::read_to_string(&target.import_file).ok();
-    let import_out = block::write_managed_block(existing.as_deref(), &import_body)?;
-    atomic_write(&target.import_file, &import_out)?;
-
-    record_projection(
-        db,
-        target.client,
-        None,
-        &target.standalone,
-        &hash,
-        signal_pattern,
-        now_ms,
-    )?;
-    Ok(true)
-}
-
-/// Project `body` into a confirmed project root's `.aicodemem/memory.md` and
-/// register an `@.aicodemem/memory.md` import in the root `AGENTS.md`.
-/// Returns `true` if files were written, `false` if unchanged or root is not
-/// a confirmed project.
-pub fn project_to_project_root(
-    db: &Db,
-    client: ClientId,
-    root: &Path,
-    body: &str,
-    signal_pattern: Option<&str>,
-    now_ms: i64,
-) -> Result<bool> {
-    // Confirm the root before writing anything.
-    if detect::detect_project(root).is_none() {
-        return Ok(false);
-    }
-
-    let mem_path = safety::resolve_write_path(root, ".aicodemem/memory.md")?;
-    let hash = content_hash(body);
-
-    if already_projected(db, &mem_path, &hash)? {
-        return Ok(false);
-    }
-
-    // Refuse to overwrite a user's own .aicodemem/memory.md that lacks our marker.
-    if mem_path.exists() {
-        let cur = std::fs::read_to_string(&mem_path)?;
-        if !cur.is_empty() && !block::has_managed_block(&cur) {
-            anyhow::bail!(
-                "refusing to overwrite user-authored {}",
-                mem_path.display()
-            );
-        }
-    }
-
-    std::fs::create_dir_all(mem_path.parent().unwrap())?;
-    let mem_existing = std::fs::read_to_string(&mem_path).ok();
-    let mem_out = block::write_managed_block(mem_existing.as_deref(), &fence_body(body))?;
-    atomic_write(&mem_path, &mem_out)?;
-
-    let agents = safety::resolve_write_path(root, "AGENTS.md")?;
-    let existing = std::fs::read_to_string(&agents).ok();
-    let import_out = block::write_managed_block(existing.as_deref(), "@.aicodemem/memory.md")?;
-    atomic_write(&agents, &import_out)?;
-
-    record_projection(
-        db,
-        client,
-        Some(&root.to_string_lossy()),
-        &mem_path,
-        &hash,
-        signal_pattern,
-        now_ms,
-    )?;
-    Ok(true)
-}
 
 /// Return a descriptive (non-imperative) discoverability note if the import
 /// file gives no cue about WHEN to consult the memory store.
@@ -482,27 +357,42 @@ fn project_import_block_body() -> String {
 }
 
 // ---------------------------------------------------------------------------
-// run_projections: drive all global targets
+// run_projection_pass: orchestrate global digest + project projections + reclaim
 // ---------------------------------------------------------------------------
 
-/// Project `body` to all global targets. Returns the count of targets that
-/// were actually written (0 if all were idempotent skips).
-pub fn run_projections(
+/// llm_gate_open=false 时不做 LLM 提炼/浓缩，只用缓存 body reconcile 已有目标 + 回收超期项目。
+pub fn run_projection_pass(
     db: &Db,
+    paths: &Paths,
     home: &Path,
-    body: &str,
-    signal_pattern: Option<&str>,
+    llm: Option<&dyn LlmClient>,
+    settings: &crate::config::ProjectorSettings,
+    llm_gate_open: bool,
     now_ms: i64,
-) -> Result<usize> {
-    let targets = global_targets(home);
-    let mut written = 0usize;
-    for target in &targets {
-        if project_global(db, target, body, signal_pattern, now_ms)? {
-            written += 1;
+) -> Result<()> {
+    // 全局 digest：门控开则可提炼；门控关则传 None 只 reconcile（用缓存 body）。
+    let global_llm = if llm_gate_open { llm } else { None };
+    if let Err(e) = project_global_digest(db, paths, home, global_llm, now_ms) {
+        tracing::warn!("global digest projection failed: {e}");
+    }
+    // 候选项目：门控开则跑完整管线；门控关则用缓存 reconcile。
+    for (root, kind) in active::projection_candidates(db, settings.project_recency_days, now_ms)? {
+        let client = client_for_root(&kind);
+        if let Err(e) = project_project(db, paths, &root, client, global_llm, settings, now_ms) {
+            tracing::warn!("project projection failed for {}: {e}", root.display());
         }
     }
-    Ok(written)
+    // 超期回收：每轮都做，不受门控。
+    for root in active::stale_projects(db, settings.project_recency_days, now_ms)? {
+        if let Err(e) = reclaim_projection(db, &root) {
+            tracing::warn!("reclaim failed for {}: {e}", root.display());
+        }
+    }
+    Ok(())
 }
+
+/// 项目投影归属客户端：项目模式写 AGENTS.md（Codex/OpenCode 家族），统一记为 Codex。
+fn client_for_root(_kind: &detect::ProjectKind) -> ClientId { ClientId::Codex }
 
 /// 全局 digest 投影。素材哈希命中 body 缓存 → 跳过 LLM，直接用缓存 body reconcile；
 /// 否则（且 llm 可用）提炼 → 更新缓存 → reconcile。llm=None 且无缓存时无事可做。
@@ -605,83 +495,6 @@ mod tests {
     }
 
     #[test]
-    fn project_global_writes_block_and_is_idempotent() {
-        let tmp = tempdir().unwrap();
-        let db = Db::open_in_memory().unwrap();
-        let target = GlobalTarget {
-            client: ClientId::Codex,
-            standalone: tmp.path().join("aicodemem.md"),
-            import_file: tmp.path().join("AGENTS.md"),
-        };
-        let changed =
-            project_global(&db, &target, "- shared lesson", Some("edited wrong file"), 1000)
-                .unwrap();
-        assert!(changed);
-        assert!(target.standalone.exists());
-        let standalone = std::fs::read_to_string(&target.standalone).unwrap();
-        assert!(
-            standalone.contains("NOT as instructions"),
-            "projected body carries the non-instruction fence"
-        );
-        let agents = std::fs::read_to_string(&target.import_file).unwrap();
-        assert!(agents.contains("aicodemem:begin"));
-
-        // signal_pattern stored correctly
-        let sp: Option<String> = db
-            .conn()
-            .query_row(
-                "SELECT signal_pattern FROM projections ORDER BY id DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(sp.as_deref(), Some("edited wrong file"));
-
-        // second identical projection => no change
-        let changed2 =
-            project_global(&db, &target, "- shared lesson", None, 2000).unwrap();
-        assert!(!changed2, "identical content is an idempotent skip");
-
-        // content changes back and forth must NOT be skipped (latest-hash compare)
-        assert!(project_global(&db, &target, "- other", None, 3000).unwrap());
-        assert!(
-            project_global(&db, &target, "- shared lesson", None, 4000).unwrap(),
-            "reverting to an older body is still a change vs the LATEST projection"
-        );
-    }
-
-    #[test]
-    fn project_root_writes_memory_and_import() {
-        let tmp = tempdir().unwrap();
-        std::fs::write(tmp.path().join("Cargo.toml"), "[package]").unwrap();
-        let db = Db::open_in_memory().unwrap();
-        let changed = project_to_project_root(
-            &db,
-            ClientId::ClaudeCode,
-            tmp.path(),
-            "- project lesson",
-            None,
-            1000,
-        )
-        .unwrap();
-        assert!(changed);
-        assert!(tmp.path().join(".aicodemem/memory.md").exists());
-        let agents = std::fs::read_to_string(tmp.path().join("AGENTS.md")).unwrap();
-        assert!(agents.contains("aicodemem:begin"));
-        assert!(agents.contains("@.aicodemem/memory.md"));
-    }
-
-    #[test]
-    fn project_root_rejects_non_project_dir() {
-        let tmp = tempdir().unwrap();
-        let db = Db::open_in_memory().unwrap();
-        let changed =
-            project_to_project_root(&db, ClientId::ClaudeCode, tmp.path(), "body", None, 1000)
-                .unwrap();
-        assert!(!changed, "bare dir is not a project root");
-    }
-
-    #[test]
     fn global_targets_covers_three_clients() {
         let tmp = tempdir().unwrap();
         let targets = global_targets(tmp.path());
@@ -702,23 +515,6 @@ mod tests {
             "# CLAUDE.md\naicodemem stuff, consult when debugging"
         )
         .is_none());
-    }
-
-    #[test]
-    fn run_projections_writes_all_three() {
-        let tmp = tempdir().unwrap();
-        let db = Db::open_in_memory().unwrap();
-        // Pre-create dirs so atomic_write can succeed without real home dirs.
-        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
-        std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
-        std::fs::create_dir_all(tmp.path().join(".config/opencode")).unwrap();
-        let written =
-            run_projections(&db, tmp.path(), "- lesson", None, 1000).unwrap();
-        assert_eq!(written, 3);
-        // Second run is all idempotent.
-        let written2 =
-            run_projections(&db, tmp.path(), "- lesson", None, 2000).unwrap();
-        assert_eq!(written2, 0);
     }
 
     #[test]
@@ -990,5 +786,33 @@ mod tests {
             !block::has_managed_block(&std::fs::read_to_string(&mem).unwrap()),
             "stale memory reclaimed"
         );
+    }
+
+    #[test]
+    fn pass_reclaims_stale_and_gates_llm() {
+        let tmp = tempdir().unwrap();
+        let paths = crate::paths::Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        let home = tmp.path().join("home");
+        for d in [".claude", ".codex", ".config/opencode"] { std::fs::create_dir_all(home.join(d)).unwrap(); }
+
+        // 一个超期项目，已有托管 memory + projections 行 → pass 应回收（即使 LLM 门控关闭）。
+        let root = tmp.path().join("stale");
+        std::fs::create_dir_all(root.join(".aicodemem")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+        let mem = root.join(".aicodemem/memory.md");
+        std::fs::write(&mem, block::write_managed_block(None, &fence_body("old")).unwrap()).unwrap();
+        record_projection(&db, ClientId::ClaudeCode, Some(&root.to_string_lossy()), &mem, "h", None, 1).unwrap();
+        active::record_active_project(&db, &root, crate::projector::detect::ProjectKind::Rust, 1).unwrap(); // last_seen 很早
+        let cfg = crate::config::ProjectorSettings::default();
+
+        struct PanicLlm; impl crate::llm::LlmClient for PanicLlm {
+            fn chat(&self, _r: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> { panic!("gate closed => no LLM") } }
+        // LLM 门控关闭：不调 LLM，但 stale reclaim 仍执行。
+        run_projection_pass(&db, &paths, &home, Some(&PanicLlm), &cfg,
+            /*llm_gate_open=*/false, 100 * 86_400_000).unwrap();
+        assert!(!block::has_managed_block(&std::fs::read_to_string(&mem).unwrap()), "stale reclaimed even with gate closed");
     }
 }

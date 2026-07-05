@@ -2,3 +2,5 @@ node_modules
 dist/*
 !dist/.gitkeep
 *.tsbuildinfo
+__screenshots__/
+.vitest-attachments/

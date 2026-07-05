@@ -62,22 +62,6 @@ pub fn read_wiki_page(paths: &Paths, rel: &str) -> Result<String> {
     Ok(std::fs::read_to_string(p)?)
 }
 
-pub fn save_wiki_page(paths: &Paths, rel: &str, body: &str) -> Result<()> {
-    if std::path::Path::new(rel).extension().and_then(|e| e.to_str()) != Some("md") {
-        anyhow::bail!("wiki page must end in .md: {rel}");
-    }
-    // Archived pages are frozen history — same rule as the LLM ops path.
-    if rel == ".archive" || rel.starts_with(".archive/") {
-        anyhow::bail!("cannot write into .archive/: {rel}");
-    }
-    let p = confine(paths, rel)?;
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::wiki::atomic_write(&p, body)?;
-    Ok(())
-}
-
 pub fn wiki_tree(paths: &Paths) -> Result<Vec<String>> {
     let wiki = paths.wiki_dir();
     let archive = paths.wiki_archive_dir();
@@ -173,14 +157,18 @@ mod tests {
     }
 
     #[test]
-    fn wiki_page_read_write_is_path_confined() {
+    fn wiki_read_is_path_confined() {
         let tmp = tempdir().unwrap();
         let paths = Paths::new(tmp.path().join(".aicodemem"));
         paths.ensure_layout().unwrap();
-        save_wiki_page(&paths, "concepts/a.md", "hello").unwrap();
+        // Write a page directly via fs so the test doesn't depend on save_wiki_page.
+        let page = paths.wiki_dir().join("concepts").join("a.md");
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(&page, "hello").unwrap();
         assert_eq!(read_wiki_page(&paths, "concepts/a.md").unwrap(), "hello");
-        assert!(save_wiki_page(&paths, "../escape.md", "x").is_err());
+        // Traversal attempts must be rejected.
         assert!(read_wiki_page(&paths, "../../etc/passwd").is_err());
+        assert!(read_wiki_page(&paths, "../escape.md").is_err());
     }
 
     #[test]
@@ -188,8 +176,11 @@ mod tests {
         let tmp = tempdir().unwrap();
         let paths = Paths::new(tmp.path().join(".aicodemem"));
         paths.ensure_layout().unwrap();
-        save_wiki_page(&paths, "index.md", "i").unwrap();
-        save_wiki_page(&paths, "concepts/a.md", "a").unwrap();
+        // Write pages directly via fs.
+        std::fs::write(paths.wiki_dir().join("index.md"), "i").unwrap();
+        let concepts = paths.wiki_dir().join("concepts");
+        std::fs::create_dir_all(&concepts).unwrap();
+        std::fs::write(concepts.join("a.md"), "a").unwrap();
         let tree = wiki_tree(&paths).unwrap();
         assert!(tree.contains(&"index.md".to_string()));
         assert!(tree.contains(&"concepts/a.md".to_string()));

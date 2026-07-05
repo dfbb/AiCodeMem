@@ -202,7 +202,14 @@ async fn put_settings(
     .await;
     match done {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response(),
+        Ok(Err(e)) => {
+            tracing::error!("settings save failed: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response()
+        }
+        Err(e) => {
+            tracing::error!("settings save task panicked: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response()
+        }
     }
 }
 

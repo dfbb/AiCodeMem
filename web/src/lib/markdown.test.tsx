@@ -7,8 +7,8 @@ test('strips script tags and does not execute them', async () => {
   await expect.element(screen.getByText('Hi')).toBeVisible()
   // script must not run
   expect((window as unknown as { __x?: number }).__x).toBeUndefined()
-  // and the raw tag must not be in the DOM as an element
-  expect(document.querySelector('script[data-injected]')).toBeNull()
+  // and the raw tag must not appear in the rendered subtree
+  expect(screen.container.querySelector('script')).toBeNull()
 })
 
 test('drops javascript: links', async () => {

@@ -19,7 +19,10 @@ pub fn read_project_docs(root: &Path, min_chars: usize) -> Result<Option<(String
     // AGENTS.md / CLAUDE.md —— 先剥离 aicodemem 受控区块（防自反馈）
     for name in ["AGENTS.md", "CLAUDE.md"] {
         if let Ok(s) = std::fs::read_to_string(root.join(name)) {
-            parts.push(strip_managed_block(&s));
+            let stripped = strip_managed_block(&s);
+            if !stripped.trim().is_empty() {
+                parts.push(stripped);
+            }
         }
     }
     // docs/ 下的 markdown（一层，稳定顺序）

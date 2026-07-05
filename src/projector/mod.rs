@@ -300,6 +300,188 @@ pub fn discoverability_note(import_file_content: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Project-root projection helpers
+// ---------------------------------------------------------------------------
+
+/// Returns true if there is at least one projection row for this project root.
+pub fn has_project_projection(db: &Db, root: &Path) -> Result<bool> {
+    let n: i64 = db.conn().query_row(
+        "SELECT count(*) FROM projections WHERE project=?1",
+        params![root.to_string_lossy().as_ref()],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// Clear managed blocks from `.aicodemem/memory.md` and `AGENTS.md`, then
+/// delete all projection and cache rows for this project root.
+pub fn reclaim_projection(db: &Db, root: &Path) -> Result<()> {
+    // 1) Clear memory.md managed block
+    if let Ok(mem) = safety::resolve_write_path(root, ".aicodemem/memory.md") {
+        if let Ok(cur) = std::fs::read_to_string(&mem) {
+            if block::has_managed_block(&cur) {
+                atomic_write(&mem, &block::strip_managed_block(&cur))?;
+            }
+        }
+    }
+    // 2) Clear AGENTS.md managed block
+    if let Ok(agents) = safety::resolve_write_path(root, "AGENTS.md") {
+        if let Ok(cur) = std::fs::read_to_string(&agents) {
+            if block::has_managed_block(&cur) {
+                atomic_write(&agents, &block::strip_managed_block(&cur))?;
+            }
+        }
+    }
+    // 3) Delete projection rows and both cache tables
+    db.conn().execute(
+        "DELETE FROM projections WHERE project=?1",
+        params![root.to_string_lossy().as_ref()],
+    )?;
+    cache::delete_caches(db, &root.to_string_lossy())?;
+    Ok(())
+}
+
+/// Retrieval-driven project projection pipeline.
+/// - Reads project docs; if insufficient and a projection exists, reclaims it.
+/// - Extracts direction/keywords (direction cache, keyed by docs_hash).
+/// - Searches wiki for relevant pages (up to 8 hits).
+/// - If no hits and a projection exists, reclaims it.
+/// - Distills memory from hits (body cache, keyed by docs_hash + hits_hash).
+/// - Writes `.aicodemem/memory.md` (owned) and `AGENTS.md` import block.
+///
+/// `llm=None` uses cached body only; returns `Ok(())` if no cache is available.
+pub fn project_project(
+    db: &Db,
+    paths: &Paths,
+    root: &Path,
+    client: ClientId,
+    llm: Option<&dyn LlmClient>,
+    settings: &crate::config::ProjectorSettings,
+    now_ms: i64,
+) -> Result<()> {
+    if detect::detect_project(root).is_none() {
+        return Ok(());
+    }
+    let root_key = root.to_string_lossy().to_string();
+
+    // 1) Read project docs. Insufficient → reclaim if projection exists.
+    let (docs, docs_hash) =
+        match project_digest::read_project_docs(root, settings.project_doc_min_chars)? {
+            Some(x) => x,
+            None => {
+                if has_project_projection(db, root)? {
+                    reclaim_projection(db, root)?;
+                }
+                return Ok(());
+            }
+        };
+
+    // 2) Direction/keywords — first-level cache (docs_hash).
+    let dcache = cache::get_direction(db, &root_key)?;
+    let (direction, keywords) = match &dcache {
+        Some(c) if c.docs_hash == docs_hash => (c.direction.clone(), c.keywords.clone()),
+        _ => match llm {
+            Some(llm) => {
+                let (dir, kw) = project_digest::extract_direction_keywords(llm, &docs)?;
+                cache::put_direction(
+                    db,
+                    &root_key,
+                    &cache::DirectionCache {
+                        docs_hash: docs_hash.clone(),
+                        direction: dir.clone(),
+                        keywords: kw.clone(),
+                    },
+                    now_ms,
+                )?;
+                (dir, kw)
+            }
+            // No LLM and no cached direction; fall through to body cache below.
+            None => (String::new(), Vec::new()),
+        },
+    };
+
+    // 3) Retrieve matching wiki pages (full body).
+    let query = if keywords.is_empty() {
+        direction.clone()
+    } else {
+        keywords.join(" ")
+    };
+    let mut hits: Vec<(String, String)> = Vec::new();
+    if !query.trim().is_empty() {
+        for h in crate::retrieval::search_combined(db, paths, &query, 8)? {
+            if let Ok(body) = std::fs::read_to_string(paths.wiki_dir().join(&h.path)) {
+                hits.push((h.path, body));
+            }
+        }
+    }
+
+    // No hits → reclaim existing projection if present.
+    if hits.is_empty() {
+        if has_project_projection(db, root)? {
+            reclaim_projection(db, root)?;
+        }
+        return Ok(());
+    }
+
+    let hits_hash = content_hash(
+        &hits
+            .iter()
+            .map(|(p, b)| format!("{p}\n{b}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+
+    // 4) Distill memory — second-level cache (docs_hash + hits_hash).
+    let bcache = cache::get_body(db, &root_key)?;
+    let body = match &bcache {
+        Some(c)
+            if c.docs_hash == docs_hash
+                && c.hits_hash.as_deref() == Some(hits_hash.as_str()) =>
+        {
+            c.body.clone()
+        }
+        _ => match llm {
+            Some(llm) => {
+                let m = project_digest::distill_project_memory(llm, &hits, &direction)?;
+                cache::put_body(
+                    db,
+                    &root_key,
+                    &cache::BodyCache {
+                        docs_hash: docs_hash.clone(),
+                        hits_hash: Some(hits_hash.clone()),
+                        body: m.clone(),
+                    },
+                    now_ms,
+                )?;
+                m
+            }
+            None => match &bcache {
+                Some(c) => c.body.clone(),
+                None => return Ok(()),
+            },
+        },
+    };
+
+    // 5) Write memory.md (owned) + AGENTS.md import block.
+    let mem_path = safety::resolve_write_path(root, ".aicodemem/memory.md")?;
+    reconcile_owned_file(&mem_path, &body)?;
+    let agents = safety::resolve_write_path(root, "AGENTS.md")?;
+    reconcile_import_file(&agents, &project_import_block_body())?;
+
+    let hash = content_hash(&fence_body(&body));
+    record_projection(db, client, Some(&root_key), &mem_path, &hash, None, now_ms)?;
+    Ok(())
+}
+
+/// Deterministic import block body for project AGENTS.md.
+/// Always includes "@.aicodemem/memory.md" plus the discoverability note
+/// (passing empty string guarantees a note is returned).
+fn project_import_block_body() -> String {
+    let note = discoverability_note("").expect("empty content always yields a note");
+    format!("@.aicodemem/memory.md\n\n{note}")
+}
+
+// ---------------------------------------------------------------------------
 // run_projections: drive all global targets
 // ---------------------------------------------------------------------------
 
@@ -596,5 +778,217 @@ mod tests {
         // 素材未变 → 不调 LLM（PanicLlm），但 import 被 reconcile 恢复
         project_global_digest(&db, &paths, &home, Some(&PanicLlm), 2000).unwrap();
         assert!(std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap().contains("@aicodemem.md"));
+    }
+
+    #[test]
+    fn reclaim_clears_both_blocks_and_records() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(root.join(".aicodemem")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+        let db = Db::open_in_memory().unwrap();
+        // Set up managed blocks + projection row + cache row
+        let mem = root.join(".aicodemem/memory.md");
+        std::fs::write(&mem, block::write_managed_block(None, &fence_body("m")).unwrap()).unwrap();
+        let agents = root.join("AGENTS.md");
+        std::fs::write(
+            &agents,
+            block::write_managed_block(Some("# user\nkeep\n"), "@.aicodemem/memory.md").unwrap(),
+        )
+        .unwrap();
+        record_projection(
+            &db,
+            ClientId::ClaudeCode,
+            Some(&root.to_string_lossy()),
+            &mem,
+            "h",
+            None,
+            1,
+        )
+        .unwrap();
+        cache::put_body(
+            &db,
+            &root.to_string_lossy(),
+            &cache::BodyCache {
+                docs_hash: "d".into(),
+                hits_hash: Some("hh".into()),
+                body: "m".into(),
+            },
+            1,
+        )
+        .unwrap();
+
+        reclaim_projection(&db, &root).unwrap();
+        // Both managed blocks cleared; user content preserved
+        assert!(!block::has_managed_block(
+            &std::fs::read_to_string(&mem).unwrap()
+        ));
+        let a = std::fs::read_to_string(&agents).unwrap();
+        assert!(a.contains("keep") && !block::has_managed_block(&a));
+        // Projection rows and caches deleted
+        let n: i64 = db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM projections WHERE project=?1",
+                [root.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(cache::get_body(&db, &root.to_string_lossy())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn project_project_full_pipeline_and_caching() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountLlm {
+            dir: AtomicUsize,
+            mem: AtomicUsize,
+        }
+        impl crate::llm::LlmClient for CountLlm {
+            fn chat(
+                &self,
+                r: &crate::llm::ChatRequest,
+            ) -> anyhow::Result<crate::llm::ChatResponse> {
+                let c = &r.messages[0].content;
+                if c.contains("DIRECTION:") {
+                    self.dir.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::llm::ChatResponse {
+                        content: "DIRECTION: web\nKEYWORDS: axum, sqlite".into(),
+                    })
+                } else {
+                    self.mem.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::llm::ChatResponse {
+                        content: "- project lesson".into(),
+                    })
+                }
+            }
+        }
+        let tmp = tempdir().unwrap();
+        let paths = crate::paths::Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        // Wiki page that can be matched by "axum" or "sqlite"
+        std::fs::create_dir_all(paths.wiki_dir().join("pitfalls")).unwrap();
+        std::fs::write(
+            paths.wiki_dir().join("pitfalls/axum.md"),
+            "---\ntier: procedural\n---\naxum sqlite pooling pitfall",
+        )
+        .unwrap();
+        crate::retrieval::fts::reindex_all(&Db::open(&paths.db()).unwrap(), &paths).unwrap();
+        // Project root with enough docs
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(
+            root.join("README.md"),
+            format!("axum sqlite service. {}", "detail ".repeat(40)),
+        )
+        .unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        let cfg = crate::config::ProjectorSettings::default();
+        let llm = CountLlm {
+            dir: AtomicUsize::new(0),
+            mem: AtomicUsize::new(0),
+        };
+
+        project_project(
+            &db,
+            &paths,
+            &root,
+            ClientId::ClaudeCode,
+            Some(&llm),
+            &cfg,
+            1000,
+        )
+        .unwrap();
+        // memory.md written with fence + AGENTS.md import
+        let mem = std::fs::read_to_string(root.join(".aicodemem/memory.md")).unwrap();
+        assert!(mem.contains("project lesson") && mem.contains(PROJECTION_NOTICE));
+        let ag = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+        assert!(ag.contains("@.aicodemem/memory.md"));
+        // Second run: docs and hits unchanged → neither LLM called again
+        project_project(
+            &db,
+            &paths,
+            &root,
+            ClientId::ClaudeCode,
+            Some(&llm),
+            &cfg,
+            2000,
+        )
+        .unwrap();
+        assert_eq!(
+            llm.dir.load(Ordering::SeqCst),
+            1,
+            "direction LLM cached by docs_hash"
+        );
+        assert_eq!(
+            llm.mem.load(Ordering::SeqCst),
+            1,
+            "memory LLM cached by docs_hash+hits_hash"
+        );
+    }
+
+    #[test]
+    fn project_project_reclaims_when_docs_insufficient() {
+        let tmp = tempdir().unwrap();
+        let paths = crate::paths::Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(root.join(".aicodemem")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        // Pre-create a managed projection
+        let mem = root.join(".aicodemem/memory.md");
+        std::fs::write(
+            &mem,
+            block::write_managed_block(None, &fence_body("old")).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("AGENTS.md"),
+            block::write_managed_block(None, "@.aicodemem/memory.md").unwrap(),
+        )
+        .unwrap();
+        record_projection(
+            &db,
+            ClientId::ClaudeCode,
+            Some(&root.to_string_lossy()),
+            &mem,
+            "h",
+            None,
+            1,
+        )
+        .unwrap();
+        // README too short → docs insufficient → should reclaim
+        std::fs::write(root.join("README.md"), "short").unwrap();
+        let cfg = crate::config::ProjectorSettings::default();
+        struct PanicLlm;
+        impl crate::llm::LlmClient for PanicLlm {
+            fn chat(
+                &self,
+                _r: &crate::llm::ChatRequest,
+            ) -> anyhow::Result<crate::llm::ChatResponse> {
+                panic!("no LLM on reclaim")
+            }
+        }
+        project_project(
+            &db,
+            &paths,
+            &root,
+            ClientId::ClaudeCode,
+            Some(&PanicLlm),
+            &cfg,
+            2000,
+        )
+        .unwrap();
+        assert!(
+            !block::has_managed_block(&std::fs::read_to_string(&mem).unwrap()),
+            "stale memory reclaimed"
+        );
     }
 }

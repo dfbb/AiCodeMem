@@ -10,6 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::path::Path;
 
+#[derive(Clone)]
 pub struct MasterKey([u8; 32]);
 
 impl MasterKey {

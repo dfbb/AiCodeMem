@@ -2,7 +2,7 @@
 pub mod reeval;
 
 use crate::db::Db;
-use crate::llm::{ChatMessage, ChatRequest, LlmClient, LlmPrivacy, is_local_endpoint};
+use crate::llm::{ChatMessage, ChatRequest, LlmClient, LlmPrivacy};
 use crate::paths::Paths;
 use crate::redact::redact;
 use crate::wiki::journal::{commit_file_ops, op_id_for_lint};
@@ -29,6 +29,7 @@ pub fn parse_lint_ops(llm_json: &str) -> Result<Vec<FileOp>> {
 }
 
 /// Run one lint pass. Returns number of ops applied (0 if privacy/absence skips the LLM).
+#[allow(clippy::too_many_arguments)]
 pub fn run_lint(
     db: &mut Db,
     paths: &Paths,
@@ -41,12 +42,9 @@ pub fn run_lint(
 ) -> Result<usize> {
     let privacy = LlmPrivacy::parse(privacy)?;
     let Some(llm) = llm else { return Ok(0); };
-    match privacy {
-        LlmPrivacy::Disabled => return Ok(0),
-        LlmPrivacy::LocalOnly if !is_local_endpoint(llm_base_url) => return Ok(0),
-        // Confirm gating is surfaced to the daemon/web; here we treat unconfirmed as skip.
-        LlmPrivacy::Confirm => return Ok(0),
-        _ => {}
+    // Same egress gate as ingest/embedding (Confirm counts as unconfirmed => skip).
+    if !crate::llm::egress_allowed(privacy, llm_base_url) {
+        return Ok(0);
     }
     let prompt = build_lint_prompt(index_md, sampled);
     let req = ChatRequest {

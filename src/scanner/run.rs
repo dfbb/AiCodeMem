@@ -29,7 +29,21 @@ pub fn scan_jsonl_once(
                 // Seq-cursor clients (opencode, plan 11) keep file_size at 0 and
                 // fall through to a cheap `seq > last_seq` read.
                 let meta = std::fs::metadata(&session.path).ok();
-                let grown = meta.map(|m| m.len() as i64 > cur.file_size).unwrap_or(false);
+                let len = meta.map(|m| m.len() as i64);
+                // Session files are append-only by contract; a file now SHORTER
+                // than the ingest anchor was truncated/rewritten. Reading would
+                // seek past EOF (0 bytes) forever — surface it instead of
+                // silently skipping until the end of time.
+                if let Some(len) = len {
+                    if len < cur.last_byte_offset {
+                        tracing::warn!(
+                            "{}:{} shrank below its ingest anchor ({} < {}); \
+                             file was truncated/rewritten — skipping (reset the cursor to re-ingest)",
+                            client.as_str(), session.session_id, len, cur.last_byte_offset);
+                        continue;
+                    }
+                }
+                let grown = len.map(|l| l > cur.file_size).unwrap_or(false);
                 if cur.last_byte_offset > 0 && !grown {
                     continue;
                 }

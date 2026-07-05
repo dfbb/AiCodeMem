@@ -12,12 +12,11 @@ const DEFAULT_MAX_TOKENS: u32 = 4096;
 pub struct AnthropicClient {
     base_url: String,
     api_key: String,
-    model: String,
     http: reqwest::blocking::Client,
 }
 
 impl AnthropicClient {
-    pub fn new(base_url: String, api_key: String, model: String) -> Self {
+    pub fn new(base_url: String, api_key: String) -> Self {
         let http = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(300))
             // See openai.rs: providers close idle keep-alive sockets, so a reused
@@ -25,7 +24,7 @@ impl AnthropicClient {
             .pool_max_idle_per_host(0)
             .build()
             .expect("build blocking reqwest client");
-        Self { base_url, api_key, model, http }
+        Self { base_url, api_key, http }
     }
 
     fn endpoint(&self) -> String {

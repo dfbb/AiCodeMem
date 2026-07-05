@@ -4,14 +4,17 @@ use crate::paths::Paths;
 use crate::retrieval::SearchHit;
 use anyhow::Result;
 
-/// Sanitize free-text into a safe FTS5 MATCH expression: each alphanumeric
-/// token is double-quoted (internal quotes doubled) and tokens are OR-joined.
-/// FTS5 operators (AND/OR/NOT/NEAR/*/()) are neutralized by quoting.
+/// Sanitize free-text into a safe FTS5 MATCH expression: each token is
+/// double-quoted verbatim (internal quotes doubled) and tokens are OR-joined.
+/// FTS5 operators (AND/OR/NOT/NEAR/*/()) are neutralized by quoting; inside a
+/// quoted string the tokenizer treats punctuation as separators, so tokens
+/// like `error[E0308]` become the phrase "error e0308" without any characters
+/// being dropped. Tokens with no alphanumeric content are skipped (an
+/// all-punctuation phrase tokenizes to nothing and errors).
 pub fn normalize_fts_query(raw: &str) -> String {
     let tokens: Vec<String> = raw
         .split_whitespace()
-        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '"'))
-        .filter(|t| !t.is_empty())
+        .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect();
     tokens.join(" OR ")
@@ -140,6 +143,16 @@ mod tests {
         // internal double-quotes are doubled per FTS5 string rules
         assert!(q.contains(r#""say""#));
         assert!(q.contains(r#""hi"""#) || q.contains(r#""""hi"""#));
+    }
+
+    #[test]
+    fn boundary_punctuation_is_kept_not_trimmed() {
+        // `error[E0308]` must keep its bracketed code (quoted phrase), not
+        // get silently truncated to `error[E0308`.
+        let q = normalize_fts_query("error[E0308]");
+        assert_eq!(q, r#""error[E0308]""#);
+        // pure punctuation tokens are dropped (would tokenize to nothing)
+        assert_eq!(normalize_fts_query("--- !!!"), "");
     }
 }
 

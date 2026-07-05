@@ -33,6 +33,26 @@ static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
             re: Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").unwrap(),
             group: None,
         },
+        // GitHub tokens: ghp_/gho_/ghu_/ghs_/ghr_ classic + github_pat_ fine-grained.
+        Rule {
+            re: Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b").unwrap(),
+            group: None,
+        },
+        // Slack tokens: xoxb-/xoxp-/xoxs-/xoxa-.
+        Rule {
+            re: Regex::new(r"\bxox[bpsa]-[A-Za-z0-9-]{10,}\b").unwrap(),
+            group: None,
+        },
+        // npm tokens.
+        Rule {
+            re: Regex::new(r"\bnpm_[A-Za-z0-9]{20,}\b").unwrap(),
+            group: None,
+        },
+        // Bare JWTs (three base64url segments, header starts with eyJ).
+        Rule {
+            re: Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b").unwrap(),
+            group: None,
+        },
         // Bearer / OAuth token in an Authorization header or inline.
         Rule {
             re: Regex::new(r"(?i)bearer\s+([A-Za-z0-9._\-]{16,})").unwrap(),
@@ -129,6 +149,16 @@ mod tests {
         let out = redact("postgres://user:s3cretPass@db.host:5432/app");
         assert!(!out.contains("s3cretPass"));
         assert!(out.contains("***REDACTED***"));
+    }
+
+    #[test]
+    fn redacts_github_slack_npm_and_jwt_tokens() {
+        assert!(!redact("ghp_abcdefghij0123456789ABCDEFGHIJ01").contains("ghp_"));
+        assert!(!redact("github_pat_11ABCDEFG0123456789_abcdefghij").contains("github_pat_"));
+        assert!(!redact("xoxb-EXAMPLETOKEN0000000000").contains("xoxb-"));
+        assert!(!redact("npm_abcdefghij0123456789abcdefghij0123").contains("npm_"));
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.SflKxwRJSMeKKF2QT4fwpM";
+        assert!(!redact(jwt).contains("SflKxwRJSMeKKF2QT4fwpM"));
     }
 
     #[test]

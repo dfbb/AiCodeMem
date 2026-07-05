@@ -126,9 +126,10 @@ async fn logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response
 }
 
 async fn tree(State(st): State<Arc<AppState>>) -> Response {
-    match crate::web::routes::wiki_tree(&st.paths) {
-        Ok(t) => Json(t).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "tree error").into_response(),
+    let paths = st.paths.clone();
+    match tokio::task::spawn_blocking(move || crate::web::routes::wiki_tree(&paths)).await {
+        Ok(Ok(t)) => Json(t).into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "tree error").into_response(),
     }
 }
 
@@ -137,9 +138,10 @@ async fn get_page(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let path = q.get("path").cloned().unwrap_or_default();
-    match crate::web::routes::read_wiki_page(&st.paths, &path) {
-        Ok(md) => md.into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "no page").into_response(),
+    let paths = st.paths.clone();
+    match tokio::task::spawn_blocking(move || crate::web::routes::read_wiki_page(&paths, &path)).await {
+        Ok(Ok(md)) => md.into_response(),
+        _ => (StatusCode::NOT_FOUND, "no page").into_response(),
     }
 }
 
@@ -149,9 +151,10 @@ async fn put_page(
     body: String,
 ) -> Response {
     let path = q.get("path").cloned().unwrap_or_default();
-    match crate::web::routes::save_wiki_page(&st.paths, &path, &body) {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => (StatusCode::BAD_REQUEST, "bad path").into_response(),
+    let paths = st.paths.clone();
+    match tokio::task::spawn_blocking(move || crate::web::routes::save_wiki_page(&paths, &path, &body)).await {
+        Ok(Ok(_)) => StatusCode::NO_CONTENT.into_response(),
+        _ => (StatusCode::BAD_REQUEST, "bad path").into_response(),
     }
 }
 
@@ -163,41 +166,31 @@ async fn search(
     let limit = q.get("limit")
         .and_then(|l| l.parse::<usize>().ok())
         .unwrap_or(20);
-    match crate::db::Db::open(&st.paths.db()) {
-        Ok(db) => {
-            match crate::retrieval::search_combined(&db, &st.paths, &query, limit) {
-                Ok(hits) => Json(
-                    hits.into_iter()
-                        .map(|h| serde_json::json!({"path": h.path, "snippet": h.snippet, "score": h.score}))
-                        .collect::<Vec<_>>(),
-                )
-                .into_response(),
-                Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "search error").into_response(),
-            }
-        }
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response(),
+    let paths = st.paths.clone();
+    let hits = tokio::task::spawn_blocking(move || {
+        let db = crate::db::Db::open(&paths.db())?;
+        crate::retrieval::search_combined(&db, &paths, &query, limit)
+    })
+    .await;
+    match hits {
+        Ok(Ok(hits)) => Json(
+            hits.into_iter()
+                .map(|h| serde_json::json!({"path": h.path, "snippet": h.snippet, "score": h.score}))
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "search error").into_response(),
     }
 }
 
 async fn get_settings(State(st): State<Arc<AppState>>) -> Response {
-    // Decrypt the key first, then mask the last 4 chars of the PLAINTEXT.
-    let masked = if st.settings.llm.api_key_enc.is_empty() {
-        String::new()
-    } else {
-        crate::crypto::MasterKey::load_or_create(&st.paths.master_key())
-            .ok()
-            .and_then(|mk| {
-                crate::crypto::decrypt_api_key(&mk, &st.settings.llm.api_key_enc, "llm.api_key")
-                    .ok()
-            })
-            .map(|k| crate::web::routes::mask_key(&k))
-            .unwrap_or_default()
-    };
+    // `api_key_masked` is pre-computed at `key-set` time; the web process
+    // never loads the master key or decrypts the full key.
     Json(serde_json::json!({
         "llm": {
             "provider": st.settings.llm.provider,
             "model": st.settings.llm.model,
-            "api_key_masked": masked
+            "api_key_masked": st.settings.llm.api_key_masked
         }
     }))
     .into_response()
@@ -207,24 +200,50 @@ async fn put_settings(
     State(_st): State<Arc<AppState>>,
     Json(_body): Json<serde_json::Value>,
 ) -> Response {
-    // Settings mutation (encrypt new key) is wired by the daemon in plan 13.
-    (StatusCode::NOT_IMPLEMENTED, "settings write handled by daemon").into_response()
+    // Deferred: settings mutation via web is not implemented; use the
+    // `aicodemem key-set` CLI. Kept 501 so clients get an honest signal.
+    (StatusCode::NOT_IMPLEMENTED, "use the key-set CLI").into_response()
 }
 
 async fn scan(State(_st): State<Arc<AppState>>) -> Response {
-    // Daemon injects a scan trigger channel in plan 13; stub acknowledges.
-    Json(serde_json::json!({ "triggered": true })).into_response()
+    // Deferred: no trigger channel to the daemon loop yet; be honest instead
+    // of returning a fake success.
+    (StatusCode::NOT_IMPLEMENTED, "manual trigger not wired; daemon scans on its interval")
+        .into_response()
 }
 
 async fn status(State(st): State<Arc<AppState>>) -> Response {
-    // Count wiki pages (.md files) excluding .archive/
-    let wiki_pages = crate::web::routes::wiki_tree(&st.paths)
-        .unwrap_or_default()
-        .len();
-    Json(serde_json::json!({
-        "initialized": true,
-        "wiki_pages": wiki_pages,
-        "version": env!("CARGO_PKG_VERSION")
-    }))
-    .into_response()
+    let paths = st.paths.clone();
+    let gathered = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, i64, i64, i64)> {
+        let wiki_pages = crate::web::routes::wiki_tree(&paths)?.len();
+        let db = crate::db::Db::open(&paths.db())?;
+        let count_marker = |m: &str| -> anyhow::Result<i64> {
+            Ok(db.conn().query_row(
+                "SELECT count(*) FROM reeval WHERE marker=?1",
+                [m],
+                |r| r.get(0),
+            )?)
+        };
+        Ok((
+            wiki_pages,
+            count_marker("improved")?,
+            count_marker("unchanged")?,
+            count_marker("regressed")?,
+        ))
+    })
+    .await;
+    match gathered {
+        Ok(Ok((wiki_pages, improved, unchanged, regressed))) => Json(serde_json::json!({
+            "initialized": true,
+            "wiki_pages": wiki_pages,
+            "markers_summary": {
+                "improved": improved,
+                "unchanged": unchanged,
+                "regressed": regressed
+            },
+            "version": env!("CARGO_PKG_VERSION")
+        }))
+        .into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "status error").into_response(),
+    }
 }

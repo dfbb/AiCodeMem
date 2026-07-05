@@ -430,8 +430,8 @@ mod heuristic_tests {
 
     #[test]
     fn retry_storm_fires_at_threshold() {
-        let mut cfg = ExtractSettings::default(); // retry_storm_threshold = 5
-        cfg.repeated_command_threshold = 100; // isolate: keep repeated_command quiet
+        // retry_storm_threshold = 5; repeated_command raised to stay quiet
+        let cfg = ExtractSettings { repeated_command_threshold: 100, ..Default::default() };
         let msgs: Vec<Message> = (0..5).map(|_| tool_use("Bash", "flaky deploy")).collect();
         let sigs = detect_signals(&msgs, &cfg);
         assert_eq!(sigs.iter().filter(|s| s.kind == SignalKind::RetryStorm).count(), 1);

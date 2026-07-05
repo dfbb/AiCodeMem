@@ -134,19 +134,29 @@ pub fn project_global(
         return Ok(false);
     }
 
-    // Standalone file: entirely owned — wrap in a managed block.
-    let standalone_content = block::write_managed_block(None, &fence_body(body));
+    // Standalone file: entirely owned — but refuse to overwrite a user's own
+    // file of the same name that lacks our marker (same rule as project mode).
+    if target.standalone.exists() {
+        let cur = std::fs::read_to_string(&target.standalone)?;
+        if !cur.is_empty() && !block::has_managed_block(&cur) {
+            anyhow::bail!(
+                "refusing to overwrite user-authored {}",
+                target.standalone.display()
+            );
+        }
+    }
+    let standalone_content = block::write_managed_block(None, &fence_body(body))?;
     atomic_write(&target.standalone, &standalone_content)?;
 
     // Import file: managed block containing a `@filename` import directive.
     let import_name = target
         .standalone
         .file_name()
-        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("standalone path has no file name"))?
         .to_string_lossy();
     let import_body = format!("@{import_name}");
     let existing = std::fs::read_to_string(&target.import_file).ok();
-    let import_out = block::write_managed_block(existing.as_deref(), &import_body);
+    let import_out = block::write_managed_block(existing.as_deref(), &import_body)?;
     atomic_write(&target.import_file, &import_out)?;
 
     record_projection(
@@ -198,12 +208,12 @@ pub fn project_to_project_root(
 
     std::fs::create_dir_all(mem_path.parent().unwrap())?;
     let mem_existing = std::fs::read_to_string(&mem_path).ok();
-    let mem_out = block::write_managed_block(mem_existing.as_deref(), &fence_body(body));
+    let mem_out = block::write_managed_block(mem_existing.as_deref(), &fence_body(body))?;
     atomic_write(&mem_path, &mem_out)?;
 
     let agents = safety::resolve_write_path(root, "AGENTS.md")?;
     let existing = std::fs::read_to_string(&agents).ok();
-    let import_out = block::write_managed_block(existing.as_deref(), "@.aicodemem/memory.md");
+    let import_out = block::write_managed_block(existing.as_deref(), "@.aicodemem/memory.md")?;
     atomic_write(&agents, &import_out)?;
 
     record_projection(

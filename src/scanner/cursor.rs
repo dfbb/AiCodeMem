@@ -76,9 +76,7 @@ mod tests {
     #[test]
     fn commit_ingest_advances_anchor_and_marks_ingested() {
         let db = Db::open_in_memory().unwrap();
-        let mut adv = Cursor::default();
-        adv.last_byte_offset = 4096;
-        adv.session_cwd = Some("/proj".into());
+        let adv = Cursor { last_byte_offset: 4096, session_cwd: Some("/proj".into()), ..Default::default() };
         commit_ingest(&db, ClientId::Codex, "s1", &adv).unwrap();
         let c = load(&db, ClientId::Codex, "s1").unwrap();
         assert_eq!(c.last_byte_offset, 4096);

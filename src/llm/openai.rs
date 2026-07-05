@@ -7,12 +7,11 @@ use serde_json::{json, Value};
 pub struct OpenAiClient {
     base_url: String,
     api_key: String,
-    model: String,
     http: reqwest::blocking::Client,
 }
 
 impl OpenAiClient {
-    pub fn new(base_url: String, api_key: String, model: String) -> Self {
+    pub fn new(base_url: String, api_key: String) -> Self {
         let http = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(300))
             // Don't reuse idle keep-alive connections: providers (OpenRouter/
@@ -23,7 +22,7 @@ impl OpenAiClient {
             .pool_max_idle_per_host(0)
             .build()
             .expect("build blocking reqwest client");
-        Self { base_url, api_key, model, http }
+        Self { base_url, api_key, http }
     }
 
     fn endpoint(&self) -> String {

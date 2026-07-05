@@ -29,6 +29,10 @@ pub fn save_wiki_page(paths: &Paths, rel: &str, body: &str) -> Result<()> {
     if std::path::Path::new(rel).extension().and_then(|e| e.to_str()) != Some("md") {
         anyhow::bail!("wiki page must end in .md: {rel}");
     }
+    // Archived pages are frozen history — same rule as the LLM ops path.
+    if rel == ".archive" || rel.starts_with(".archive/") {
+        anyhow::bail!("cannot write into .archive/: {rel}");
+    }
     let p = confine(paths, rel)?;
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;

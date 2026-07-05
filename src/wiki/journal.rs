@@ -183,16 +183,31 @@ pub fn recover_pending(db: &mut Db, paths: &Paths) -> Result<()> {
     };
 
     for (op_id, _source, ops_json) in pending {
-        let ops: Vec<FileOp> =
-            serde_json::from_str(&ops_json).with_context(|| format!("parse ops for {op_id}"))?;
-        apply_ops(paths, &op_id, &ops)
-            .with_context(|| format!("recover apply_ops for {op_id}"))?;
-        db.conn()
-            .execute(
-                "UPDATE file_ops_journal SET state='committed' WHERE op_id=?1",
-                [op_id.as_str()],
-            )
-            .with_context(|| format!("mark committed for {op_id}"))?;
+        // A single unrecoverable row (corrupt JSON, path rejected by rules
+        // tightened since it was written) must not wedge every future pass:
+        // mark it `failed` and move on instead of returning Err forever.
+        let replay = serde_json::from_str::<Vec<FileOp>>(&ops_json)
+            .map_err(anyhow::Error::from)
+            .and_then(|ops| apply_ops(paths, &op_id, &ops));
+        match replay {
+            Ok(()) => {
+                db.conn()
+                    .execute(
+                        "UPDATE file_ops_journal SET state='committed' WHERE op_id=?1",
+                        [op_id.as_str()],
+                    )
+                    .with_context(|| format!("mark committed for {op_id}"))?;
+            }
+            Err(e) => {
+                tracing::error!("recover_pending: replay of {op_id} failed, marking failed: {e}");
+                db.conn()
+                    .execute(
+                        "UPDATE file_ops_journal SET state='failed' WHERE op_id=?1",
+                        [op_id.as_str()],
+                    )
+                    .with_context(|| format!("mark failed for {op_id}"))?;
+            }
+        }
     }
     Ok(())
 }
@@ -320,9 +335,7 @@ mod tests {
     #[test]
     fn commit_happy_path_marks_committed_and_advances_cursor() {
         let (_tmp, paths, mut db) = setup();
-        let mut adv = Cursor::default();
-        adv.last_byte_offset = 100;
-        adv.file_size = 100;
+        let adv = Cursor { last_byte_offset: 100, file_size: 100, ..Default::default() };
         commit_file_ops(
             &mut db,
             &paths,
@@ -359,8 +372,7 @@ mod tests {
         let (_tmp, paths, mut db) = setup();
         commit_file_ops(&mut db, &paths, "op-2", "ingest", &sample_ops(), None, 1_000).unwrap();
         // Second run: must not duplicate the append, must still advance the cursor.
-        let mut adv = Cursor::default();
-        adv.last_byte_offset = 100;
+        let adv = Cursor { last_byte_offset: 100, ..Default::default() };
         commit_file_ops(
             &mut db,
             &paths,

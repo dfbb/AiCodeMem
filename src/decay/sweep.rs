@@ -20,6 +20,7 @@ pub fn forget_sweep(db: &Db, paths: &Paths, cfg: &DecaySettings, now_ms: i64) ->
     let wiki = paths.wiki_dir();
     let archive = paths.wiki_archive_dir();
     let hard = cfg.forget_mode == "hard";
+    let mut removed_rels: Vec<String> = Vec::new();
 
     let mut stack = vec![wiki.clone()];
     while let Some(dir) = stack.pop() {
@@ -64,7 +65,14 @@ pub fn forget_sweep(db: &Db, paths: &Paths, cfg: &DecaySettings, now_ms: i64) ->
                 std::fs::rename(&path, &dest)?;
                 report.archived += 1;
             }
+            removed_rels.push(rel);
         }
+    }
+
+    // Drop index.md lines that link to swept pages (design doc §forget-sweep:
+    // archived pages leave FTS, vector index, AND index.md — no dead links).
+    if !removed_rels.is_empty() {
+        remove_index_entries(&wiki.join("index.md"), &removed_rels)?;
     }
 
     // Retention purge of the archive.
@@ -73,6 +81,24 @@ pub fn forget_sweep(db: &Db, paths: &Paths, cfg: &DecaySettings, now_ms: i64) ->
         report.purged_from_archive += purge_archive(&archive, cutoff)?;
     }
     Ok(report)
+}
+
+/// Remove any index.md line containing a markdown link to a removed page.
+fn remove_index_entries(index_path: &std::path::Path, removed_rels: &[String]) -> Result<()> {
+    let Ok(index) = std::fs::read_to_string(index_path) else { return Ok(()) };
+    let needles: Vec<String> = removed_rels.iter().map(|r| format!("({r})")).collect();
+    let kept: Vec<&str> = index
+        .lines()
+        .filter(|line| !needles.iter().any(|n| line.contains(n.as_str())))
+        .collect();
+    let mut out = kept.join("\n");
+    if index.ends_with('\n') {
+        out.push('\n');
+    }
+    if out != index {
+        crate::wiki::atomic_write(index_path, &out)?;
+    }
+    Ok(())
 }
 
 fn unique_dest(dest: std::path::PathBuf, now_ms: i64) -> std::path::PathBuf {
@@ -187,10 +213,30 @@ mod tests {
         paths.ensure_layout().unwrap();
         let db = Db::open_in_memory().unwrap();
         page(&paths, "episodic/e.md", "episodic", 0);
-        let mut cfg = DecaySettings::default();
-        cfg.forget_mode = "hard".into();
+        let cfg = DecaySettings { forget_mode: "hard".into(), ..Default::default() };
         let report = forget_sweep(&db, &paths, &cfg, 200 * 86_400_000).unwrap();
         assert_eq!(report.hard_deleted, 1);
         assert!(!paths.wiki_archive_dir().join("episodic/e.md").exists());
+    }
+
+    #[test]
+    fn sweep_removes_index_md_dead_links() {
+        let tmp = tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        let db = Db::open_in_memory().unwrap();
+        page(&paths, "episodic/cold.md", "episodic", 0);
+        page(&paths, "concepts/warm.md", "semantic", 0);
+        std::fs::write(
+            paths.wiki_dir().join("index.md"),
+            "# Index\n- [cold](episodic/cold.md) gist\n- [warm](concepts/warm.md) gist\n",
+        ).unwrap();
+
+        let report = forget_sweep(&db, &paths, &DecaySettings::default(), 200 * 86_400_000).unwrap();
+        assert_eq!(report.archived, 1);
+        let index = std::fs::read_to_string(paths.wiki_dir().join("index.md")).unwrap();
+        assert!(!index.contains("episodic/cold.md"), "dead link dropped from index");
+        assert!(index.contains("concepts/warm.md"), "surviving page keeps its entry");
+        assert!(index.contains("# Index"), "non-link lines untouched");
     }
 }

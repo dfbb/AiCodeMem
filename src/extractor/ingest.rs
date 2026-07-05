@@ -3,7 +3,7 @@
 //! phase-one signals (negative ones flagged), the current index, and the
 //! schema conventions; it returns structured JSON file operations that the
 //! daemon validates and executes under the file_ops journal.
-use crate::config::Settings;
+use crate::config::ExtractSettings;
 use crate::db::Db;
 use crate::extractor::overlap::{parse_overlap, Overlap};
 use crate::extractor::signals::{should_promote, Signal};
@@ -220,6 +220,7 @@ pub fn finalize_ops(paths: &Paths, ops: Vec<FileOp>, source: &str) -> Result<Vec
 /// prompt -> LLM ops -> promotion enforcement -> finalize -> journal commit
 /// (which atomically advances the ingest anchor). FTS reindex of the written
 /// pages is the daemon's follow-up (plans 06+), not done here.
+#[allow(clippy::too_many_arguments)]
 pub fn ingest_session(
     db: &mut Db,
     paths: &Paths,
@@ -227,6 +228,7 @@ pub fn ingest_session(
     item: &ScanItem,
     signals: &[Signal],
     tier: IngestTier,
+    extract: &ExtractSettings,
     now_ms: i64,
 ) -> Result<()> {
     let client = item.session.client;
@@ -264,10 +266,9 @@ pub fn ingest_session(
     })?;
     let mut ops = parse_ops(&resp.content)?;
 
-    let settings = Settings::load_or_default(&paths.settings_toml())?;
     let mut has_promoted = false;
     for s in signals.iter().filter(|s| s.kind.is_negative()) {
-        if should_promote(&*db, s.kind, &s.pattern, s.project.as_deref(), &settings.extract)? {
+        if should_promote(&*db, s.kind, &s.pattern, s.project.as_deref(), extract)? {
             has_promoted = true;
             break;
         }
@@ -453,10 +454,7 @@ mod session_tests {
     }
 
     fn scan_item(session_id: &str) -> ScanItem {
-        let mut advanced = Cursor::default();
-        advanced.last_byte_offset = 2048;
-        advanced.file_size = 2048;
-        advanced.mtime = 1_000;
+        let advanced = Cursor { last_byte_offset: 2048, file_size: 2048, mtime: 1_000, ..Default::default() };
         ScanItem {
             session: SessionRef {
                 client: ClientId::ClaudeCode,
@@ -487,7 +485,7 @@ mod session_tests {
     fn skip_tier_commits_cursor_without_llm_or_files() {
         let (_tmp, paths, mut db) = setup();
         let item = scan_item("s-skip");
-        ingest_session(&mut db, &paths, &PanicLlm, &item, &[], IngestTier::Skip, 1_000).unwrap();
+        ingest_session(&mut db, &paths, &PanicLlm, &item, &[], IngestTier::Skip, &ExtractSettings::default(), 1_000).unwrap();
         let cur = cursor::load(&db, ClientId::ClaudeCode, "s-skip").unwrap();
         assert!(cur.ingested);
         assert_eq!(cur.last_byte_offset, 2048);
@@ -499,7 +497,7 @@ mod session_tests {
         let (_tmp, paths, mut db) = setup();
         let llm = FakeLlm { canned: CANNED_OPS.to_string(), called: AtomicBool::new(false) };
         let item = scan_item("s1");
-        ingest_session(&mut db, &paths, &llm, &item, &[], IngestTier::Full, 1_000).unwrap();
+        ingest_session(&mut db, &paths, &llm, &item, &[], IngestTier::Full, &ExtractSettings::default(), 1_000).unwrap();
         assert!(llm.called.load(Ordering::SeqCst));
 
         let page = std::fs::read_to_string(paths.wiki_dir().join("pitfalls/npm-peer-dep.md")).unwrap();
@@ -532,11 +530,11 @@ mod session_tests {
         };
         // Cross-session frequency >= negative_signal_promote_threshold (3).
         for (sid, ts) in [("a", 1), ("b", 2), ("c", 3)] {
-            persist_signals(&db, ClientId::ClaudeCode, sid, &[sig.clone()], ts).unwrap();
+            persist_signals(&db, ClientId::ClaudeCode, sid, std::slice::from_ref(&sig), ts).unwrap();
         }
         let llm = FakeLlm { canned: CANNED_OPS.to_string(), called: AtomicBool::new(false) };
         let item = scan_item("s2");
-        ingest_session(&mut db, &paths, &llm, &item, &[sig], IngestTier::Full, 1_000).unwrap();
+        ingest_session(&mut db, &paths, &llm, &item, &[sig], IngestTier::Full, &ExtractSettings::default(), 1_000).unwrap();
         let page = std::fs::read_to_string(paths.wiki_dir().join("pitfalls/npm-peer-dep.md")).unwrap();
         assert_eq!(
             crate::wiki::parse_tier(&page).as_deref(),
@@ -565,7 +563,7 @@ mod session_tests {
         ]"###;
         let llm = FakeLlm { canned: canned.to_string(), called: AtomicBool::new(false) };
         let item = scan_item("s3");
-        ingest_session(&mut db, &paths, &llm, &item, &[], IngestTier::Full, 1_000).unwrap();
+        ingest_session(&mut db, &paths, &llm, &item, &[], IngestTier::Full, &ExtractSettings::default(), 1_000).unwrap();
 
         assert!(
             !paths.wiki_dir().join("pitfalls/duplicate-attempt.md").exists(),

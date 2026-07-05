@@ -48,6 +48,9 @@ fn run_once_inner(
     let items = scan_jsonl_once(&db, &readers, settings.scan.quiet_period_secs, now_ms)?;
     let sessions = items.len();
     let mut ingested = 0;
+    // First negative-signal pattern seen this pass, linked to the projection
+    // row so plan 10's re-eval can compare before/after frequency.
+    let mut projection_signal: Option<String> = None;
 
     for item in &items {
         let signals = detect_signals(&item.messages, &settings.extract);
@@ -71,7 +74,7 @@ fn run_once_inner(
             // on a later pass. persist_signals runs only AFTER a successful
             // ingest+commit, so a failed/retried session never double-counts.
             if let Err(e) = crate::extractor::ingest::ingest_session(
-                &mut db, paths, llm, item, &signals, tier, now_ms) {
+                &mut db, paths, llm, item, &signals, tier, &settings.extract, now_ms) {
                 tracing::warn!(
                     "ingest failed for {}:{} — will retry next pass: {e}",
                     item.session.client.as_str(), item.session.session_id);
@@ -80,33 +83,63 @@ fn run_once_inner(
             crate::extractor::signals::persist_signals(
                 &db, item.session.client, &item.session.session_id, &signals, now_ms)?;
             ingested += 1;
-
-            // Run projections: project wiki index to global per-client targets.
-            let home = projection_home.clone()
-                .or_else(|| std::env::var("HOME").ok().map(std::path::PathBuf::from));
-            if let Some(home) = home {
-                let body = std::fs::read_to_string(paths.wiki_dir().join("index.md"))
-                    .unwrap_or_default();
-                let signal_pattern = signals.iter()
+            if projection_signal.is_none() {
+                projection_signal = signals.iter()
                     .find(|s| s.kind.is_negative())
-                    .map(|s| s.pattern.as_str());
-                if let Err(e) = crate::projector::run_projections(
-                    &db, &home, &body, signal_pattern, now_ms,
-                ) {
-                    tracing::warn!("run_projections failed: {e}");
-                }
+                    .map(|s| s.pattern.clone());
             }
         }
         // No LLM configured: leave the anchor unadvanced; the session is
         // retried on a later pass once the LLM is available.
     }
 
+    // Run projections once per pass (not per session): project the wiki index
+    // to the global per-client targets. Idempotent via content hash.
+    if ingested > 0 {
+        let home = projection_home.clone()
+            .or_else(|| std::env::var("HOME").ok().map(std::path::PathBuf::from));
+        if let Some(home) = home {
+            let body = std::fs::read_to_string(paths.wiki_dir().join("index.md"))
+                .unwrap_or_default();
+            if let Err(e) = crate::projector::run_projections(
+                &db, &home, &body, projection_signal.as_deref(), now_ms,
+            ) {
+                tracing::warn!("run_projections failed: {e}");
+            }
+        }
+    }
+
     // Rebuild FTS from the (possibly updated) wiki.
     reindex_all(&db, paths)?;
-    // Decay sweep.
-    crate::decay::sweep::forget_sweep(&db, paths, &settings.decay, now_ms)?;
+    // Decay sweep, gated by `[decay].sweep_interval_secs` (default daily) with
+    // its last-run time persisted in `meta` so restarts don't reset the clock.
+    if interval_elapsed(&db, "last_sweep_ms", settings.decay.sweep_interval_secs, now_ms)? {
+        crate::decay::sweep::forget_sweep(&db, paths, &settings.decay, now_ms)?;
+        set_meta_ms(&db, "last_sweep_ms", now_ms)?;
+    }
 
     Ok(ScanSummary { sessions, ingested, new: ingested })
+}
+
+/// True when `interval_secs` have elapsed since the ms timestamp stored under
+/// `key` in `meta` (missing key = elapsed).
+fn interval_elapsed(db: &Db, key: &str, interval_secs: u64, now_ms: i64) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let last: Option<i64> = db.conn()
+        .query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key=?1", [key], |r| r.get(0))
+        .optional()?;
+    Ok(match last {
+        Some(last) => now_ms - last >= (interval_secs as i64) * 1000,
+        None => true,
+    })
+}
+
+fn set_meta_ms(db: &Db, key: &str, now_ms: i64) -> Result<()> {
+    db.conn().execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+        rusqlite::params![key, now_ms.to_string()],
+    )?;
+    Ok(())
 }
 
 /// Convenience wrapper used by the CLI: builds real readers + real LLM.
@@ -114,6 +147,13 @@ fn run_once_inner(
 /// `ChatRequest.model` that `ingest_session`/`run_lint` send gets filled from
 /// `LlmSettings.model`. (Plan 04 provides `impl LlmClient for Box<dyn LlmClient>`.)
 pub fn run_once(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64) -> Result<ScanSummary> {
+    let readers = build_home_readers(settings);
+    let llm = build_gated_llm(settings, mk);
+    run_once_with(paths, settings, mk, now_ms, readers,
+        llm.as_ref().map(|l| l as &dyn LlmClient))
+}
+
+fn build_home_readers(settings: &Settings) -> Vec<Box<dyn HistoryReader>> {
     let mut readers: Vec<Box<dyn HistoryReader>> = Vec::new();
     if settings.scan.clients.iter().any(|c| c == "claude_code") {
         if let Ok(r) = crate::scanner::claude_code::ClaudeCodeReader::from_home() { readers.push(Box::new(r)); }
@@ -124,11 +164,27 @@ pub fn run_once(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64)
     if settings.scan.clients.iter().any(|c| c == "opencode") {
         if let Ok(Some(r)) = crate::scanner::opencode::OpenCodeReader::from_home() { readers.push(Box::new(r)); }
     }
-    let llm = crate::llm::build_client(&settings.llm, mk).ok().map(|inner| {
+    readers
+}
+
+/// Build the LLM client ONLY if `[extract].llm_privacy` allows egress to the
+/// configured endpoint (design doc lines 394–398: the policy governs EVERY
+/// outbound path — ingest included, not just lint/embedding). `None` means
+/// sessions are scanned but not ingested; cursors stay unadvanced for retry.
+fn build_gated_llm(
+    settings: &Settings,
+    mk: &MasterKey,
+) -> Option<crate::extractor::ingest::WithDefaultModel<Box<dyn LlmClient>>> {
+    let privacy = crate::llm::LlmPrivacy::parse(&settings.extract.llm_privacy).ok()?;
+    if !crate::llm::egress_allowed(privacy, &settings.llm.base_url) {
+        tracing::info!(
+            "llm_privacy={} blocks egress to {} — scanning without ingest",
+            settings.extract.llm_privacy, settings.llm.base_url);
+        return None;
+    }
+    crate::llm::build_client(&settings.llm, mk).ok().map(|inner| {
         crate::extractor::ingest::WithDefaultModel { inner, model: settings.llm.model.clone() }
-    });
-    run_once_with(paths, settings, mk, now_ms, readers,
-        llm.as_ref().map(|l| l as &dyn LlmClient))
+    })
 }
 
 /// `scan --testrun`: read REAL machine history via `from_home()` readers, but
@@ -136,19 +192,8 @@ pub fn run_once(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64)
 /// global projections into `paths.root` so no real `~/.claude/CLAUDE.md`,
 /// `~/.codex/AGENTS.md`, etc. are ever touched.
 pub fn run_once_testrun(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64) -> Result<ScanSummary> {
-    let mut readers: Vec<Box<dyn HistoryReader>> = Vec::new();
-    if settings.scan.clients.iter().any(|c| c == "claude_code") {
-        if let Ok(r) = crate::scanner::claude_code::ClaudeCodeReader::from_home() { readers.push(Box::new(r)); }
-    }
-    if settings.scan.clients.iter().any(|c| c == "codex") {
-        if let Ok(r) = crate::scanner::codex::CodexReader::from_home() { readers.push(Box::new(r)); }
-    }
-    if settings.scan.clients.iter().any(|c| c == "opencode") {
-        if let Ok(Some(r)) = crate::scanner::opencode::OpenCodeReader::from_home() { readers.push(Box::new(r)); }
-    }
-    let llm = crate::llm::build_client(&settings.llm, mk).ok().map(|inner| {
-        crate::extractor::ingest::WithDefaultModel { inner, model: settings.llm.model.clone() }
-    });
+    let readers = build_home_readers(settings);
+    let llm = build_gated_llm(settings, mk);
     // Projections land under the sandbox root (paths.root/projected/{.claude,...}).
     let projection_home = paths.root.join("projected");
     run_once_inner(paths, settings, mk, now_ms, readers,
@@ -175,34 +220,52 @@ pub async fn run_daemon(paths: Paths, settings: Settings, _foreground: bool) -> 
     }
 
     let interval = Duration::from_secs(settings.scan.interval_secs.max(1));
-    let lint_interval_ms = (settings.lint.interval_secs as i64) * 1000;
-    let mut last_lint_ms: i64 = 0;
     loop {
         // now_ms injected from the real clock here only (top of the loop).
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        match run_once(&paths, &settings, &mk, now_ms) {
-            Ok(s) => tracing::info!("scan pass: {} sessions, {} ingested", s.sessions, s.ingested),
-            Err(e) => tracing::error!("scan pass failed: {e}"),
-        }
-        // Interval-gated lint pass (plan 10): index.md + sampled pages -> LLM
-        // fix ops, privacy-gated inside run_lint itself.
-        if now_ms - last_lint_ms >= lint_interval_ms {
-            last_lint_ms = now_ms;
-            if let Err(e) = run_lint_pass(&paths, &settings, &mk, now_ms) {
-                tracing::error!("lint pass failed: {e}");
+        // run_once / run_lint_pass are synchronous and call blocking reqwest
+        // internally — they must not run on the async runtime's core threads.
+        let pass = {
+            let paths = Paths::new(paths.root.clone());
+            let settings = settings.clone();
+            let mk = mk.clone();
+            tokio::task::spawn_blocking(move || {
+                let scan = run_once(&paths, &settings, &mk, now_ms);
+                // Interval-gated lint pass (plan 10); the gate is persisted in
+                // `meta` inside run_lint_pass so restarts don't retrigger it.
+                let lint = run_lint_pass(&paths, &settings, &mk, now_ms);
+                (scan, lint)
+            })
+            .await
+        };
+        match pass {
+            Ok((scan, lint)) => {
+                match scan {
+                    Ok(s) => tracing::info!("scan pass: {} sessions, {} ingested", s.sessions, s.ingested),
+                    Err(e) => tracing::error!("scan pass failed: {e}"),
+                }
+                if let Err(e) = lint {
+                    tracing::error!("lint pass failed: {e}");
+                }
             }
+            Err(e) => tracing::error!("scan task panicked: {e}"),
         }
         tokio::time::sleep(interval).await;
     }
 }
 
 /// One lint pass: read index.md, sample up to 5 wiki pages, run plan 10's
-/// privacy-gated `run_lint` with the wrapped (default-model) client.
+/// privacy-gated `run_lint` with the wrapped (default-model) client. Gated by
+/// `[lint].interval_secs` with the last-run time persisted in `meta`.
 fn run_lint_pass(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64) -> Result<()> {
     let mut db = Db::open(&paths.db())?;
+    if !interval_elapsed(&db, "last_lint_ms", settings.lint.interval_secs, now_ms)? {
+        return Ok(());
+    }
+    set_meta_ms(&db, "last_lint_ms", now_ms)?;
     let index_md = std::fs::read_to_string(paths.wiki_dir().join("index.md")).unwrap_or_default();
     // Sample pages: first 5 tree entries excluding the root special files.
     let mut sampled: Vec<(String, String)> = Vec::new();
@@ -224,14 +287,20 @@ fn run_lint_pass(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64
     )?;
     tracing::info!("lint pass applied {n} ops");
 
-    // Improvement re-eval: for each projection with a signal_pattern, compare
-    // before/after frequency and record a marker. Heuristic only, no LLM.
+    // Improvement re-eval: for each projection target's LATEST row with a
+    // signal_pattern, compare before/after frequency and record a marker.
+    // Heuristic only, no LLM. (projections is append-only — older rows for
+    // the same target are superseded, not re-evaluated.)
     let projections: Vec<(String, String, String, i64)> = {
         let mut stmt = db.conn().prepare(
-            "SELECT target_file, signal_pattern, \
-             COALESCE((SELECT kind FROM signals WHERE pattern=projections.signal_pattern LIMIT 1), 'rejection'), \
-             projected_at \
-             FROM projections WHERE signal_pattern IS NOT NULL"
+            "SELECT p.target_file, p.signal_pattern, \
+             COALESCE((SELECT kind FROM signals WHERE pattern=p.signal_pattern \
+                       ORDER BY created_at DESC LIMIT 1), 'rejection'), \
+             p.projected_at \
+             FROM projections p \
+             JOIN (SELECT target_file, MAX(id) AS max_id FROM projections \
+                   WHERE signal_pattern IS NOT NULL GROUP BY target_file) latest \
+               ON p.id = latest.max_id"
         )?;
         let rows: Vec<_> = stmt.query_map([], |r| {
             Ok((
@@ -340,6 +409,30 @@ mod tests {
     }
 
     #[test]
+    fn gated_llm_none_when_privacy_disabled_or_remote_local_only() {
+        // H1 regression: llm_privacy must gate the INGEST egress path too.
+        let tmp = tempdir().unwrap();
+        let mk = MasterKey::load_or_create(&tmp.path().join("master.key")).unwrap();
+
+        let mut s = Settings::default(); // base_url = api.openai.com (remote)
+        s.extract.llm_privacy = "disabled".into();
+        assert!(build_gated_llm(&s, &mk).is_none(), "disabled => never build a client");
+
+        s.extract.llm_privacy = "confirm".into();
+        assert!(build_gated_llm(&s, &mk).is_none(), "unconfirmed => skip");
+
+        s.extract.llm_privacy = "local_only".into();
+        assert!(build_gated_llm(&s, &mk).is_none(), "local_only + remote endpoint => skip");
+
+        s.llm.base_url = "http://127.0.0.1:11434/v1".into();
+        assert!(build_gated_llm(&s, &mk).is_some(), "local_only + local endpoint => allowed");
+
+        s.extract.llm_privacy = "redact".into();
+        s.llm.base_url = "https://api.openai.com/v1".into();
+        assert!(build_gated_llm(&s, &mk).is_some(), "redact => allowed");
+    }
+
+    #[test]
     fn has_high_freq_negative_promotes_tier() {
         use crate::extractor::signals::{persist_signals, Signal, SignalKind};
         let tmp = tempdir().unwrap();
@@ -358,7 +451,7 @@ mod tests {
         };
         for i in 0..3u64 {
             persist_signals(&db, crate::scanner::ClientId::ClaudeCode,
-                &format!("seed-{i}"), &[sig.clone()], i as i64).unwrap();
+                &format!("seed-{i}"), std::slice::from_ref(&sig), i as i64).unwrap();
         }
         drop(db);
 

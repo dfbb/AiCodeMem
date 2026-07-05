@@ -22,12 +22,14 @@ pub struct LlmSettings {
     pub provider: String,      // openai | anthropic
     pub base_url: String,
     pub api_key_enc: String,   // base64(nonce||ct||tag), empty until configured
+    pub api_key_masked: String, // display-only "****1234", set at key-set time
     pub model: String,
 }
 impl Default for LlmSettings {
     fn default() -> Self {
         Self { provider: "openai".into(), base_url: "https://api.openai.com/v1".into(),
-                api_key_enc: String::new(), model: "gpt-4o".into() }
+                api_key_enc: String::new(), api_key_masked: String::new(),
+                model: "gpt-4o".into() }
     }
 }
 
@@ -120,6 +122,8 @@ pub struct LoggingSettings {
     pub level: String,           // crit | info | debug
     pub color: String,           // auto | always | never
     pub file: String,
+    /// NOT IMPLEMENTED: payload logging is not wired anywhere. If it ever is,
+    /// the payload MUST pass through `redact()` before hitting the log file.
     pub log_payloads: bool,
     pub payload_max_chars: u32,
 }

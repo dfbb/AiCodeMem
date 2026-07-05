@@ -73,26 +73,20 @@ impl LlmPrivacy {
 /// Is `base_url` a local endpoint? Used by the `local_only` policy to decide
 /// whether an outbound call may leave the machine. Covers loopback, `localhost`,
 /// IPv6 loopback, and RFC1918 private ranges (10/8, 172.16/12, 192.168/16).
+/// The host must be a literal IP (or `localhost`) — a DNS name like
+/// `127.0.0.1.evil.com` is NOT local, since we judge the string, not what it
+/// resolves to.
 pub fn is_local_endpoint(base_url: &str) -> bool {
     let host = host_of(base_url);
     let h = host.to_ascii_lowercase();
-    if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+    if h == "localhost" {
         return true;
     }
-    if h.starts_with("127.") || h.starts_with("10.") || h.starts_with("192.168.") {
-        return true;
+    match h.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
     }
-    // 172.16.0.0 – 172.31.255.255
-    if let Some(rest) = h.strip_prefix("172.") {
-        if let Some((second, _)) = rest.split_once('.') {
-            if let Ok(n) = second.parse::<u8>() {
-                if (16..=31).contains(&n) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 /// Extract the host from a URL without pulling a URL crate: strip scheme, path,
@@ -109,6 +103,18 @@ fn host_of(base_url: &str) -> String {
     authority.split(':').next().unwrap_or(authority).to_string()
 }
 
+/// Central egress gate: may content be sent to the LLM at `base_url` under
+/// `privacy`? Every outbound path (ingest, lint, embedding) must consult this
+/// BEFORE building/using a client. `Confirm` counts as "no" here — unconfirmed
+/// calls are skipped until a confirmation surface exists (web/CLI).
+pub fn egress_allowed(privacy: LlmPrivacy, base_url: &str) -> bool {
+    match privacy {
+        LlmPrivacy::Disabled | LlmPrivacy::Confirm => false,
+        LlmPrivacy::LocalOnly => is_local_endpoint(base_url),
+        LlmPrivacy::Redact => true,
+    }
+}
+
 /// Build the configured client, decrypting `api_key_enc` via the master key.
 /// The decrypted key is moved into the client and never logged. An empty
 /// `api_key_enc` yields an empty key (local endpoints may need none).
@@ -122,12 +128,10 @@ pub fn build_client(cfg: &LlmSettings, mk: &MasterKey) -> Result<Box<dyn LlmClie
         "openai" => Ok(Box::new(openai::OpenAiClient::new(
             cfg.base_url.clone(),
             api_key,
-            cfg.model.clone(),
         ))),
         "anthropic" => Ok(Box::new(anthropic::AnthropicClient::new(
             cfg.base_url.clone(),
             api_key,
-            cfg.model.clone(),
         ))),
         other => Err(anyhow!(
             "unknown llm.provider: {other} (expected openai|anthropic)"
@@ -173,6 +177,7 @@ mod tests {
         let mk = MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
         let enc = crate::crypto::encrypt_api_key(&mk, "sk-test-key", "llm.api_key");
         let cfg = LlmSettings {
+            api_key_masked: String::new(),
             provider: "openai".into(),
             base_url: "http://127.0.0.1:11434/v1".into(),
             api_key_enc: enc,
@@ -189,6 +194,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mk = MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
         let cfg = LlmSettings {
+            api_key_masked: String::new(),
             provider: "anthropic".into(),
             base_url: "https://api.anthropic.com".into(),
             api_key_enc: String::new(),
@@ -204,6 +210,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mk = MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
         let cfg = LlmSettings {
+            api_key_masked: String::new(),
             provider: "gemini".into(),
             base_url: "x".into(),
             api_key_enc: String::new(),

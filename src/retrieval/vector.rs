@@ -3,7 +3,7 @@
 use crate::config::RetrievalSettings;
 use crate::crypto::{decrypt_api_key, MasterKey};
 use crate::db::Db;
-use crate::llm::{is_local_endpoint, LlmPrivacy};
+use crate::llm::LlmPrivacy;
 use crate::redact::redact;
 use crate::retrieval::SearchHit;
 use anyhow::{Context, Result};
@@ -183,9 +183,6 @@ pub fn build_embedder(
         return Ok(None);
     }
     let privacy = LlmPrivacy::parse(extract_privacy)?;
-    if matches!(privacy, LlmPrivacy::Disabled) {
-        return Ok(None);
-    }
     match cfg.embedding_provider.as_str() {
         "local" => {
             // Local inference runtime (candle/onnxruntime) is a deferred
@@ -193,10 +190,9 @@ pub fn build_embedder(
             Ok(None)
         }
         "openrouter" | "openai" => {
+            // Same egress gate as ingest/lint: disabled/confirm never send,
             // local_only forbids a non-local remote endpoint.
-            if matches!(privacy, LlmPrivacy::LocalOnly)
-                && !is_local_endpoint(&cfg.embedding_base_url)
-            {
+            if !crate::llm::egress_allowed(privacy, &cfg.embedding_base_url) {
                 return Ok(None);
             }
             if cfg.embedding_api_key_enc.is_empty() {
@@ -215,8 +211,7 @@ pub fn build_embedder(
                 // "unexpected EOF" on a provider-closed pooled connection.
                 client: reqwest::blocking::Client::builder()
                     .pool_max_idle_per_host(0)
-                    .build()
-                    .expect("build blocking reqwest client"),
+                    .build()?,
             })))
         }
         _ => Ok(None),
@@ -294,8 +289,7 @@ mod build_tests {
 
     #[test]
     fn disabled_when_vector_off() {
-        let mut cfg = RetrievalSettings::default();
-        cfg.vector_enabled = false;
+        let cfg = RetrievalSettings { vector_enabled: false, ..Default::default() };
         assert!(build_embedder(&cfg, "redact", &mk()).unwrap().is_none());
     }
 

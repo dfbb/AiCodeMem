@@ -215,6 +215,8 @@ fn main() -> anyhow::Result<()> {
             let enc = aicodemem::crypto::encrypt_api_key(&mk, &key, "llm.api_key");
             let mut settings = aicodemem::config::Settings::load_or_default(&paths.settings_toml())?;
             settings.llm.api_key_enc = enc;
+            // Pre-computed display value so the web UI never decrypts the key.
+            settings.llm.api_key_masked = aicodemem::web::routes::mask_key(&key);
             if let Some(p) = provider {
                 settings.llm.provider = p;
             }

@@ -13,6 +13,30 @@ pub enum ProjectKind {
     Unknown,
 }
 
+impl ProjectKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProjectKind::Rust => "rust",
+            ProjectKind::Node => "node",
+            ProjectKind::Python => "python",
+            ProjectKind::Go => "go",
+            ProjectKind::Java => "java",
+            ProjectKind::Unknown => "unknown",
+        }
+    }
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> ProjectKind {
+        match s {
+            "rust" => ProjectKind::Rust,
+            "node" => ProjectKind::Node,
+            "python" => ProjectKind::Python,
+            "go" => ProjectKind::Go,
+            "java" => ProjectKind::Java,
+            _ => ProjectKind::Unknown,
+        }
+    }
+}
+
 /// Return `Some(kind)` if `root` is a confirmed project directory, `None` otherwise.
 /// Checks for well-known manifest files and `.git`. A bare directory with no
 /// markers returns `None`.
@@ -75,6 +99,14 @@ mod tests {
     #[test]
     fn nonexistent_is_none() {
         assert!(detect_project(std::path::Path::new("/nonexistent/xyz")).is_none());
+    }
+
+    #[test]
+    fn kind_str_roundtrip() {
+        for k in [ProjectKind::Rust, ProjectKind::Node, ProjectKind::Python,
+                  ProjectKind::Go, ProjectKind::Java, ProjectKind::Unknown] {
+            assert_eq!(ProjectKind::from_str(k.as_str()), k);
+        }
     }
 
     #[test]

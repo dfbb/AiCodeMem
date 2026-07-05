@@ -1,6 +1,7 @@
 //! Projector: dual-mode projection (global + project-root) with idempotency
 //! and discoverability checks. Design doc M10.
 
+pub mod active;
 pub mod block;
 pub mod cache;
 pub mod detect;

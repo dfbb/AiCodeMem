@@ -97,3 +97,11 @@ CREATE TABLE IF NOT EXISTS projection_body_cache (
   body       TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+-- Spec A: 活跃项目追踪（cwd 采集，供项目投影候选 + 超期回收）。
+CREATE TABLE IF NOT EXISTS active_projects (
+  root          TEXT PRIMARY KEY,   -- 确认过的项目根绝对路径
+  kind          TEXT NOT NULL,
+  first_seen_ms INTEGER NOT NULL,
+  last_seen_ms  INTEGER NOT NULL
+);

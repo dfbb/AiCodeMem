@@ -33,9 +33,14 @@ tempfile = "3"
 sha2 = "0.10"
 subtle = "2"
 axum = "0.7"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 tower-http = { version = "0.5", features = ["fs", "set-header"] }
 tar = "0.4"
 flate2 = "1"
+rust-embed = { version = "8", optional = true }
 
 [dev-dependencies]
+
+[features]
+embed-web = ["dep:rust-embed"]
+

@@ -4,9 +4,12 @@
 pub mod block;
 pub mod cache;
 pub mod detect;
+pub mod global_digest;
 pub mod safety;
 
 use crate::db::Db;
+use crate::llm::LlmClient;
+use crate::paths::Paths;
 use crate::scanner::ClientId;
 use crate::wiki::atomic_write;
 use anyhow::Result;
@@ -113,7 +116,7 @@ pub fn global_targets(home: &Path) -> Vec<GlobalTarget> {
 // Private helpers
 // ---------------------------------------------------------------------------
 
-fn content_hash(s: &str) -> String {
+pub(crate) fn content_hash(s: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(s.as_bytes());
@@ -317,6 +320,55 @@ pub fn run_projections(
     Ok(written)
 }
 
+/// 全局 digest 投影。素材哈希命中 body 缓存 → 跳过 LLM，直接用缓存 body reconcile；
+/// 否则（且 llm 可用）提炼 → 更新缓存 → reconcile。llm=None 且无缓存时无事可做。
+pub fn project_global_digest(
+    db: &Db,
+    paths: &Paths,
+    home: &Path,
+    llm: Option<&dyn LlmClient>,
+    now_ms: i64,
+) -> Result<()> {
+    let (material, docs_hash) = global_digest::collect_global_material(paths)?;
+    let cached = cache::get_body(db, cache::GLOBAL_TARGET)?;
+    let body = match &cached {
+        Some(c) if c.docs_hash == docs_hash => c.body.clone(),
+        _ => match llm {
+            Some(llm) => {
+                let d = global_digest::distill_global_digest(llm, &material)?;
+                cache::put_body(
+                    db,
+                    cache::GLOBAL_TARGET,
+                    &cache::BodyCache {
+                        docs_hash: docs_hash.clone(),
+                        hits_hash: None,
+                        body: d.clone(),
+                    },
+                    now_ms,
+                )?;
+                d
+            }
+            None => match &cached {
+                Some(c) => c.body.clone(),
+                None => return Ok(()),
+            },
+        },
+    };
+    let hash = content_hash(&body);
+    for target in global_targets(home) {
+        reconcile_owned_file(&target.standalone, &body)?;
+        let import_name = target
+            .standalone
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("standalone path has no file name"))?
+            .to_string_lossy()
+            .to_string();
+        reconcile_import_file(&target.import_file, &format!("@{import_name}"))?;
+        record_projection(db, target.client, None, &target.standalone, &hash, None, now_ms)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -483,5 +535,64 @@ mod tests {
         let written2 =
             run_projections(&db, tmp.path(), "- lesson", None, 2000).unwrap();
         assert_eq!(written2, 0);
+    }
+
+    #[test]
+    fn global_digest_projects_and_is_llm_idempotent() {
+        struct FakeLlm(std::sync::atomic::AtomicUsize);
+        impl crate::llm::LlmClient for FakeLlm {
+            fn chat(&self, _r: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(crate::llm::ChatResponse { content: "- shared lesson".into() })
+            }
+        }
+        let tmp = tempdir().unwrap();
+        let paths = crate::paths::Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        std::fs::create_dir_all(paths.wiki_dir().join("pitfalls")).unwrap();
+        std::fs::write(paths.wiki_dir().join("pitfalls/a.md"), "---\ntier: procedural\n---\navoid X").unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        let home = tmp.path().join("home");
+        for d in [".claude", ".codex", ".config/opencode"] { std::fs::create_dir_all(home.join(d)).unwrap(); }
+        let llm = FakeLlm(std::sync::atomic::AtomicUsize::new(0));
+
+        project_global_digest(&db, &paths, &home, Some(&llm), 1000).unwrap();
+        let sa = std::fs::read_to_string(home.join(".claude/aicodemem.md")).unwrap();
+        assert!(sa.contains("shared lesson") && sa.contains(PROJECTION_NOTICE));
+        let imp = std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
+        assert!(imp.contains("@aicodemem.md"));
+        // 素材未变 → 第二次不再调 LLM（复用缓存 body），文件仍在
+        project_global_digest(&db, &paths, &home, Some(&llm), 2000).unwrap();
+        assert_eq!(llm.0.load(std::sync::atomic::Ordering::SeqCst), 1, "material unchanged => LLM called once");
+    }
+
+    #[test]
+    fn global_digest_reconcile_restores_deleted_import_without_llm() {
+        struct PanicLlm;
+        impl crate::llm::LlmClient for PanicLlm {
+            fn chat(&self, _r: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
+                panic!("must not call LLM when material unchanged");
+            }
+        }
+        let tmp = tempdir().unwrap();
+        let paths = crate::paths::Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        std::fs::create_dir_all(paths.wiki_dir().join("pitfalls")).unwrap();
+        std::fs::write(paths.wiki_dir().join("pitfalls/a.md"), "---\ntier: procedural\n---\navoid X").unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        let home = tmp.path().join("home");
+        for d in [".claude", ".codex", ".config/opencode"] { std::fs::create_dir_all(home.join(d)).unwrap(); }
+        // 先用可用 LLM 建立缓存
+        struct Once; impl crate::llm::LlmClient for Once {
+            fn chat(&self, _r: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
+                Ok(crate::llm::ChatResponse { content: "- shared lesson".into() }) } }
+        project_global_digest(&db, &paths, &home, Some(&Once), 1000).unwrap();
+        // 删掉 import 文件
+        std::fs::remove_file(home.join(".claude/CLAUDE.md")).unwrap();
+        // 素材未变 → 不调 LLM（PanicLlm），但 import 被 reconcile 恢复
+        project_global_digest(&db, &paths, &home, Some(&PanicLlm), 2000).unwrap();
+        assert!(std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap().contains("@aicodemem.md"));
     }
 }

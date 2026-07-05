@@ -3,11 +3,13 @@ import { useTranslation } from 'react-i18next'
 import { useWikiTree, useWikiPage } from './use-wiki'
 import { SafeMarkdown } from '@/lib/markdown'
 import { cn } from '@/lib/utils'
+import { Route } from '@/routes/_authenticated/wiki'
 
 export function WikiPage() {
   const { t } = useTranslation()
+  const search = Route.useSearch()
   const tree = useWikiTree()
-  const [selected, setSelected] = useState<string | null>(null)
+  const [selected, setSelected] = useState<string | null>(() => search.path ?? null)
   const page = useWikiPage(selected)
 
   return (

@@ -4,6 +4,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { WikiPage } from './index'
 import { api } from '@/lib/api'
 
+vi.mock('@/routes/_authenticated/wiki', () => ({
+  Route: { useSearch: () => ({ path: undefined }) },
+}))
+
 test('renders tree entries from the API', async () => {
   vi.spyOn(api, 'get').mockImplementation(((url: string) => {
     if (url === '/wiki/tree') return Promise.resolve({ data: ['index.md', 'pitfalls/a.md'] })

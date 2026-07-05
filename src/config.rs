@@ -55,13 +55,12 @@ pub struct ExtractSettings {
     pub negative_signal_promote_threshold: u32,
     pub ingest_tier_skip_max_signals: u32,
     pub ingest_tier_full_min_signals: u32,
-    pub llm_privacy: String,   // redact | local_only | confirm | disabled
 }
 impl Default for ExtractSettings {
     fn default() -> Self {
         Self { repeated_command_threshold: 3, retry_storm_threshold: 5,
                 negative_signal_promote_threshold: 3, ingest_tier_skip_max_signals: 0,
-                ingest_tier_full_min_signals: 4, llm_privacy: "redact".into() }
+                ingest_tier_full_min_signals: 4 }
     }
 }
 
@@ -200,7 +199,6 @@ mod tests {
         assert_eq!(s.decay.lambda, 0.02);
         assert_eq!(s.decay.cold_threshold, 0.20);
         assert_eq!(s.decay.forget_mode, "archive");
-        assert_eq!(s.extract.llm_privacy, "redact");
         assert_eq!(s.retrieval.embedding_provider, "openrouter");
         assert_eq!(s.retrieval.rrf_k, 60);
         assert_eq!(s.logging.level, "info");

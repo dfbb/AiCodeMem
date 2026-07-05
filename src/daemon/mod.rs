@@ -148,7 +148,7 @@ fn set_meta_ms(db: &Db, key: &str, now_ms: i64) -> Result<()> {
 /// `LlmSettings.model`. (Plan 04 provides `impl LlmClient for Box<dyn LlmClient>`.)
 pub fn run_once(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64) -> Result<ScanSummary> {
     let readers = build_home_readers(settings);
-    let llm = build_gated_llm(settings, mk);
+    let llm = build_llm(settings, mk);
     run_once_with(paths, settings, mk, now_ms, readers,
         llm.as_ref().map(|l| l as &dyn LlmClient))
 }
@@ -167,21 +167,13 @@ fn build_home_readers(settings: &Settings) -> Vec<Box<dyn HistoryReader>> {
     readers
 }
 
-/// Build the LLM client ONLY if `[extract].llm_privacy` allows egress to the
-/// configured endpoint (design doc lines 394–398: the policy governs EVERY
-/// outbound path — ingest included, not just lint/embedding). `None` means
-/// sessions are scanned but not ingested; cursors stay unadvanced for retry.
-fn build_gated_llm(
+/// Build the configured LLM client (redact-on-send is unconditional; privacy is
+/// achieved by pointing base_url at a self-hosted endpoint). `None` only when no
+/// client can be built (e.g. bad provider) — sessions then scan without ingest.
+fn build_llm(
     settings: &Settings,
     mk: &MasterKey,
 ) -> Option<crate::extractor::ingest::WithDefaultModel<Box<dyn LlmClient>>> {
-    let privacy = crate::llm::LlmPrivacy::parse(&settings.extract.llm_privacy).ok()?;
-    if !crate::llm::egress_allowed(privacy, &settings.llm.base_url) {
-        tracing::info!(
-            "llm_privacy={} blocks egress to {} — scanning without ingest",
-            settings.extract.llm_privacy, settings.llm.base_url);
-        return None;
-    }
     crate::llm::build_client(&settings.llm, mk).ok().map(|inner| {
         crate::extractor::ingest::WithDefaultModel { inner, model: settings.llm.model.clone() }
     })
@@ -193,7 +185,7 @@ fn build_gated_llm(
 /// `~/.codex/AGENTS.md`, etc. are ever touched.
 pub fn run_once_testrun(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64) -> Result<ScanSummary> {
     let readers = build_home_readers(settings);
-    let llm = build_gated_llm(settings, mk);
+    let llm = build_llm(settings, mk);
     // Projections land under the sandbox root (paths.root/projected/{.claude,...}).
     let projection_home = paths.root.join("projected");
     run_once_inner(paths, settings, mk, now_ms, readers,
@@ -276,13 +268,10 @@ fn run_lint_pass(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64
         }
         if sampled.len() >= 5 { break; }
     }
-    let llm = crate::llm::build_client(&settings.llm, mk).ok().map(|inner| {
-        crate::extractor::ingest::WithDefaultModel { inner, model: settings.llm.model.clone() }
-    });
+    let llm = build_llm(settings, mk);
     let n = crate::lint::run_lint(
         &mut db, paths,
         llm.as_ref().map(|l| l as &dyn crate::llm::LlmClient),
-        &settings.extract.llm_privacy, &settings.llm.base_url,
         &index_md, &sampled, now_ms,
     )?;
     tracing::info!("lint pass applied {n} ops");
@@ -406,30 +395,6 @@ mod tests {
             None).unwrap();
         assert!(summary.sessions >= 1);
         assert_eq!(summary.ingested, 0, "no LLM => no ingest");
-    }
-
-    #[test]
-    fn gated_llm_none_when_privacy_disabled_or_remote_local_only() {
-        // H1 regression: llm_privacy must gate the INGEST egress path too.
-        let tmp = tempdir().unwrap();
-        let mk = MasterKey::load_or_create(&tmp.path().join("master.key")).unwrap();
-
-        let mut s = Settings::default(); // base_url = api.openai.com (remote)
-        s.extract.llm_privacy = "disabled".into();
-        assert!(build_gated_llm(&s, &mk).is_none(), "disabled => never build a client");
-
-        s.extract.llm_privacy = "confirm".into();
-        assert!(build_gated_llm(&s, &mk).is_none(), "unconfirmed => skip");
-
-        s.extract.llm_privacy = "local_only".into();
-        assert!(build_gated_llm(&s, &mk).is_none(), "local_only + remote endpoint => skip");
-
-        s.llm.base_url = "http://127.0.0.1:11434/v1".into();
-        assert!(build_gated_llm(&s, &mk).is_some(), "local_only + local endpoint => allowed");
-
-        s.extract.llm_privacy = "redact".into();
-        s.llm.base_url = "https://api.openai.com/v1".into();
-        assert!(build_gated_llm(&s, &mk).is_some(), "redact => allowed");
     }
 
     #[test]

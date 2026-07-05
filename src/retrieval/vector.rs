@@ -3,7 +3,6 @@
 use crate::config::RetrievalSettings;
 use crate::crypto::{decrypt_api_key, MasterKey};
 use crate::db::Db;
-use crate::llm::LlmPrivacy;
 use crate::redact::redact;
 use crate::retrieval::SearchHit;
 use anyhow::{Context, Result};
@@ -172,46 +171,26 @@ impl Embedder for OpenRouterEmbedder {
     }
 }
 
-/// Build the configured embedder, honoring `llm_privacy`. Returns `None` to
-/// signal "degrade to pure FTS5" — never an error for a mere unavailability.
+/// Build the configured embedder. Returns `None` to signal "degrade to pure
+/// FTS5" — never an error for a mere unavailability.
 pub fn build_embedder(
     cfg: &RetrievalSettings,
-    extract_privacy: &str,
     mk: &MasterKey,
 ) -> Result<Option<Box<dyn Embedder>>> {
     if !cfg.vector_enabled {
         return Ok(None);
     }
-    let privacy = LlmPrivacy::parse(extract_privacy)?;
     match cfg.embedding_provider.as_str() {
-        "local" => {
-            // Local inference runtime (candle/onnxruntime) is a deferred
-            // follow-up — degrade to pure FTS5 for now.
-            Ok(None)
-        }
+        "local" => Ok(None),
         "openrouter" | "openai" => {
-            // Same egress gate as ingest/lint: disabled/confirm never send,
-            // local_only forbids a non-local remote endpoint.
-            if !crate::llm::egress_allowed(privacy, &cfg.embedding_base_url) {
-                return Ok(None);
-            }
-            if cfg.embedding_api_key_enc.is_empty() {
-                return Ok(None);
-            }
-            let api_key =
-                decrypt_api_key(mk, &cfg.embedding_api_key_enc, "retrieval.embedding_api_key")?;
-            // Dim by known model: qwen3-embedding-4b = 2560, others = 1024.
+            if cfg.embedding_api_key_enc.is_empty() { return Ok(None); }
+            let api_key = decrypt_api_key(mk, &cfg.embedding_api_key_enc, "retrieval.embedding_api_key")?;
             let dim = if cfg.embedding_model.contains("4b") { 2560 } else { 1024 };
             Ok(Some(Box::new(OpenRouterEmbedder {
                 base_url: cfg.embedding_base_url.clone(),
                 model: cfg.embedding_model.clone(),
-                api_key,
-                dim,
-                // See openai.rs: disable idle keep-alive reuse to avoid
-                // "unexpected EOF" on a provider-closed pooled connection.
-                client: reqwest::blocking::Client::builder()
-                    .pool_max_idle_per_host(0)
-                    .build()?,
+                api_key, dim,
+                client: reqwest::blocking::Client::builder().pool_max_idle_per_host(0).build()?,
             })))
         }
         _ => Ok(None),
@@ -290,14 +269,7 @@ mod build_tests {
     #[test]
     fn disabled_when_vector_off() {
         let cfg = RetrievalSettings { vector_enabled: false, ..Default::default() };
-        assert!(build_embedder(&cfg, "redact", &mk()).unwrap().is_none());
-    }
-
-    #[test]
-    fn local_only_refuses_remote_openrouter() {
-        let cfg = RetrievalSettings::default(); // provider=openrouter, remote base_url
-        let out = build_embedder(&cfg, "local_only", &mk()).unwrap();
-        assert!(out.is_none(), "remote embedding forbidden under local_only");
+        assert!(build_embedder(&cfg, &mk()).unwrap().is_none());
     }
 
     #[test]

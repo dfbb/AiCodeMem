@@ -2,7 +2,7 @@
 pub mod reeval;
 
 use crate::db::Db;
-use crate::llm::{ChatMessage, ChatRequest, LlmClient, LlmPrivacy};
+use crate::llm::{ChatMessage, ChatRequest, LlmClient};
 use crate::paths::Paths;
 use crate::redact::redact;
 use crate::wiki::journal::{commit_file_ops, op_id_for_lint};
@@ -28,34 +28,24 @@ pub fn parse_lint_ops(llm_json: &str) -> Result<Vec<FileOp>> {
     crate::extractor::ingest::parse_ops(llm_json)
 }
 
-/// Run one lint pass. Returns number of ops applied (0 if privacy/absence skips the LLM).
-#[allow(clippy::too_many_arguments)]
+/// Run one lint pass. Returns number of ops applied (0 if LLM absent).
 pub fn run_lint(
     db: &mut Db,
     paths: &Paths,
     llm: Option<&dyn LlmClient>,
-    privacy: &str,
-    llm_base_url: &str,
     index_md: &str,
     sampled: &[(String, String)],
     now_ms: i64,
 ) -> Result<usize> {
-    let privacy = LlmPrivacy::parse(privacy)?;
     let Some(llm) = llm else { return Ok(0); };
-    // Same egress gate as ingest/embedding (Confirm counts as unconfirmed => skip).
-    if !crate::llm::egress_allowed(privacy, llm_base_url) {
-        return Ok(0);
-    }
     let prompt = build_lint_prompt(index_md, sampled);
     let req = ChatRequest {
         messages: vec![ChatMessage { role: "user".into(), content: prompt }],
-        model: String::new(), // daemon injects the configured model
+        model: String::new(),
     };
     let resp = llm.chat(&req)?;
     let ops = parse_lint_ops(&resp.content)?;
-    if ops.is_empty() {
-        return Ok(0);
-    }
+    if ops.is_empty() { return Ok(0); }
     let op_id = op_id_for_lint(now_ms, &resp.content);
     commit_file_ops(db, paths, &op_id, "lint", &ops, None, now_ms)?;
     Ok(ops.len())
@@ -90,17 +80,6 @@ mod tests {
     }
 
     #[test]
-    fn run_lint_disabled_privacy_skips_llm() {
-        let tmp = tempdir().unwrap();
-        let paths = Paths::new(tmp.path().join(".aicodemem"));
-        paths.ensure_layout().unwrap();
-        crate::wiki::init_wiki(&paths).unwrap();
-        let mut db = Db::open_in_memory().unwrap();
-        let n = run_lint(&mut db, &paths, None, "disabled", "", "idx", &[], 1000).unwrap();
-        assert_eq!(n, 0, "disabled privacy => no LLM pass, zero ops");
-    }
-
-    #[test]
     fn run_lint_applies_ops_via_journal() {
         let tmp = tempdir().unwrap();
         let paths = Paths::new(tmp.path().join(".aicodemem"));
@@ -113,8 +92,6 @@ mod tests {
             &mut db,
             &paths,
             Some(&llm),
-            "redact",
-            "https://api.example.com",
             "idx",
             &[("a.md".into(), "body".into())],
             1000,

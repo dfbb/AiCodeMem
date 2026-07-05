@@ -1,8 +1,8 @@
 //! Central secret/credential redaction. One rule library shared by the LLM
 //! send path, log-payload redaction, and embedding input. Matches are replaced
-//! with `***REDACTED***`. Best-effort, not a secrecy guarantee (design doc
-//! line 399): high-sensitivity projects should prefer `llm_privacy=local_only`
-//! or `disabled` rather than trusting these regexes.
+//! with `***REDACTED***`. Best-effort, not a secrecy guarantee: high-sensitivity
+//! projects should point `base_url` at a self-hosted endpoint rather than
+//! trusting these regexes.
 use once_cell::sync::Lazy;
 use regex::Regex;
 

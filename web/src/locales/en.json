@@ -1,0 +1,17 @@
+{
+  "app": { "title": "aicodemem" },
+  "nav": { "wiki": "Wiki", "search": "Search", "settings": "Settings", "status": "Status" },
+  "login": { "title": "Sign in", "keyLabel": "Web key", "submit": "Sign in", "error": "Invalid key" },
+  "wiki": { "empty": "Select a page", "loading": "Loading…" },
+  "search": { "placeholder": "Search the wiki…", "noResults": "No results" },
+  "settings": {
+    "title": "Settings", "provider": "Provider", "baseUrl": "Base URL", "model": "Model",
+    "apiKey": "API key", "apiKeyHint": "Leave blank to keep the current key", "save": "Save",
+    "saved": "Settings saved", "language": "Language", "langAuto": "Auto", "langEn": "English", "langZh": "中文"
+  },
+  "status": {
+    "title": "Status", "wikiPages": "Wiki pages", "improved": "Improved",
+    "unchanged": "Unchanged", "regressed": "Regressed", "version": "Version",
+    "scanNow": "Scan now", "scanTriggered": "Scan triggered"
+  }
+}

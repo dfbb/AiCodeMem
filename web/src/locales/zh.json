@@ -1,0 +1,17 @@
+{
+  "app": { "title": "aicodemem" },
+  "nav": { "wiki": "知识库", "search": "搜索", "settings": "设置", "status": "状态" },
+  "login": { "title": "登录", "keyLabel": "Web 登录 key", "submit": "登录", "error": "无效的 key" },
+  "wiki": { "empty": "选择一个页面", "loading": "加载中…" },
+  "search": { "placeholder": "搜索知识库…", "noResults": "无结果" },
+  "settings": {
+    "title": "设置", "provider": "服务商", "baseUrl": "Base URL", "model": "模型",
+    "apiKey": "API 密钥", "apiKeyHint": "留空则保留当前密钥", "save": "保存",
+    "saved": "设置已保存", "language": "语言", "langAuto": "自动", "langEn": "English", "langZh": "中文"
+  },
+  "status": {
+    "title": "状态", "wikiPages": "知识页数", "improved": "改进",
+    "unchanged": "持平", "regressed": "退步", "version": "版本",
+    "scanNow": "立即扫描", "scanTriggered": "已触发扫描"
+  }
+}

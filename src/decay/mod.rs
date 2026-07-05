@@ -43,15 +43,16 @@ pub fn parse_frontmatter(md: &str, file_mtime_ms: i64) -> PageMeta {
     if let Some(rest) = md.strip_prefix("---\n") {
         if let Some(end) = rest.find("\n---") {
             let yaml = &rest[..end];
-            if let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(yaml) {
-                if let Some(t) = v.get("tier").and_then(|t| t.as_str()) {
-                    tier = Tier::parse(t);
-                }
-                if let Some(p) = v.get("pinned").and_then(|p| p.as_bool()) {
-                    pinned = p;
-                }
-                if let Some(u) = v.get("updated_at").and_then(|u| u.as_i64()) {
-                    updated_at_ms = u;
+            for line in yaml.lines() {
+                let line = line.trim();
+                if let Some(val) = line.strip_prefix("tier:") {
+                    tier = Tier::parse(val.trim().trim_matches('"').trim_matches('\''));
+                } else if let Some(val) = line.strip_prefix("pinned:") {
+                    pinned = val.trim() == "true";
+                } else if let Some(val) = line.strip_prefix("updated_at:") {
+                    if let Ok(n) = val.trim().parse::<i64>() {
+                        updated_at_ms = n;
+                    }
                 }
             }
         }

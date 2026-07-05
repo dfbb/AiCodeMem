@@ -54,11 +54,12 @@ pub fn search_hybrid(
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
-    let fts_hits = fts::search(db, query, limit)?;
+    let pool = limit.saturating_mul(2).max(1);
+    let fts_hits = fts::search(db, query, pool)?;
     match embedder {
-        None => Ok(fts_hits),
+        None => Ok(fts_hits.into_iter().take(limit).collect()),
         Some(emb) => {
-            let vec_hits = vector::vector_search(db, emb, query, limit).unwrap_or_default();
+            let vec_hits = vector::vector_search(db, emb, query, pool).unwrap_or_default();
             let rankings = vec![fts_hits, vec_hits];
             Ok(fusion::rrf_fuse(&rankings, rrf_k, limit))
         }

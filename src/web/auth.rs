@@ -1,5 +1,6 @@
 //! Bearer-token auth. The web key logs in and mints an in-memory session token.
 //! No cookies — the token travels only in the Authorization header.
+use subtle::ConstantTimeEq;
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -15,7 +16,7 @@ impl Auth {
 
     /// Exchange the web key for a fresh session token. None if the key is wrong.
     pub fn login(&self, key: &str) -> Option<String> {
-        if key != self.web_token {
+        if key.as_bytes().ct_eq(self.web_token.as_bytes()).unwrap_u8() == 0 {
             return None;
         }
         let mut bytes = [0u8; 32];

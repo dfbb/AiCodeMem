@@ -12,6 +12,7 @@ pub struct Settings {
     pub retrieval: RetrievalSettings,
     pub decay: DecaySettings,
     pub lint: LintSettings,
+    pub projector: ProjectorSettings,
     pub web: WebSettings,
     pub logging: LoggingSettings,
 }
@@ -117,6 +118,19 @@ impl Default for WebSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ProjectorSettings {
+    pub projection_interval_secs: u64,  // LLM digest/浓缩间隔门控，缺省每天
+    pub project_recency_days: u32,      // 活跃项目时间窗；超期触发回收
+    pub project_doc_min_chars: usize,   // 项目文档正文最小字符阈值
+}
+impl Default for ProjectorSettings {
+    fn default() -> Self {
+        Self { projection_interval_secs: 86400, project_recency_days: 30, project_doc_min_chars: 200 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LoggingSettings {
     pub level: String,           // crit | info | debug
     pub color: String,           // auto | always | never
@@ -190,6 +204,14 @@ fn write_0600_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn projector_defaults() {
+        let s = Settings::default();
+        assert_eq!(s.projector.projection_interval_secs, 86400);
+        assert_eq!(s.projector.project_recency_days, 30);
+        assert_eq!(s.projector.project_doc_min_chars, 200);
+    }
 
     #[test]
     fn defaults_have_expected_values() {

@@ -80,3 +80,20 @@ CREATE TABLE IF NOT EXISTS reeval (
 
 -- M7: FTS5 full-text index over wiki pages (derived; rebuildable).
 CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(path, body);
+
+-- Spec A: 第一级方向/关键词缓存（方向提炼 LLM 后即写，尚无 body）。
+CREATE TABLE IF NOT EXISTS projection_direction_cache (
+  target     TEXT PRIMARY KEY,   -- 项目 root 路径（全局无方向阶段）
+  docs_hash  TEXT NOT NULL,      -- 剥离受控区块后的 project_docs_hash
+  direction  TEXT NOT NULL,
+  keywords   TEXT NOT NULL,      -- JSON 数组
+  updated_at INTEGER NOT NULL
+);
+-- Spec A: 第二级投影正文缓存（浓缩 LLM / 全局 digest 提炼后写）。
+CREATE TABLE IF NOT EXISTS projection_body_cache (
+  target     TEXT PRIMARY KEY,   -- 全局固定键 'global'；项目 root 路径
+  docs_hash  TEXT NOT NULL,      -- 全局=素材 material_hash；项目=project_docs_hash
+  hits_hash  TEXT,               -- 命中页 body 哈希集合（全局 NULL）
+  body       TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);

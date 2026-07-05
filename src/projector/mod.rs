@@ -2,6 +2,7 @@
 //! and discoverability checks. Design doc M10.
 
 pub mod block;
+pub mod cache;
 pub mod detect;
 pub mod safety;
 

@@ -67,6 +67,7 @@ mod tests {
         for t in [
             "scan_cursors", "signals", "file_ops_journal",
             "page_embeddings", "projections", "reeval", "meta",
+            "projection_direction_cache", "projection_body_cache",
         ] {
             assert!(names.iter().any(|n| n == t), "missing table {t}");
         }

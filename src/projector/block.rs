@@ -26,6 +26,25 @@ pub fn extract_managed_body(content: &str) -> Option<String> {
     Some(inner.trim_matches('\n').to_string())
 }
 
+/// 移除 BEGIN..=END 受控区块（含标记与紧邻的一个尾随换行），其余原样保留。
+/// 无区块或标记错位时原样返回。
+pub fn strip_managed_block(content: &str) -> String {
+    match (content.find(BEGIN), content.find(END)) {
+        (Some(b), Some(e)) if e >= b => {
+            let after = e + END.len();
+            let rest_start = if content[after..].starts_with("\r\n") {
+                after + 2
+            } else if content[after..].starts_with('\n') {
+                after + 1
+            } else {
+                after
+            };
+            format!("{}{}", &content[..b], &content[rest_start..])
+        }
+        _ => content.to_string(),
+    }
+}
+
 /// Produce the new file content:
 /// - If `existing` is `None`, return a fresh file containing only the block.
 /// - If `existing` already contains a managed block, replace only the block body.
@@ -125,6 +144,15 @@ mod tests {
         let out = write_managed_block(None, "hello body").unwrap();
         assert_eq!(extract_managed_body(&out).as_deref(), Some("hello body"));
         assert_eq!(extract_managed_body("no markers"), None);
+    }
+
+    #[test]
+    fn strip_removes_block_keeps_user_text() {
+        let s = format!("# user\nkeep\n\n{BEGIN}\nauto gen\n{END}\ntail");
+        let out = strip_managed_block(&s);
+        assert!(out.contains("# user") && out.contains("keep") && out.contains("tail"));
+        assert!(!out.contains("auto gen") && !out.contains(BEGIN));
+        assert_eq!(strip_managed_block("no markers"), "no markers");
     }
 
     #[test]

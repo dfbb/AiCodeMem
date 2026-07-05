@@ -6,6 +6,7 @@ pub mod block;
 pub mod cache;
 pub mod detect;
 pub mod global_digest;
+pub mod project_digest;
 pub mod safety;
 
 use crate::db::Db;

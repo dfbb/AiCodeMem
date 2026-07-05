@@ -12,6 +12,20 @@ pub fn has_managed_block(content: &str) -> bool {
     content.contains(BEGIN) && content.contains(END)
 }
 
+/// Return the body between BEGIN and END markers, trimming surrounding newlines.
+/// `write_managed_block` writes `{BEGIN}\n{body}\n{END}\n`, so the inner slice
+/// is `"\n{body}\n"` — we trim the wrapping newlines to recover `body`.
+pub fn extract_managed_body(content: &str) -> Option<String> {
+    let b = content.find(BEGIN)?;
+    let e = content.find(END)?;
+    if e < b {
+        return None;
+    }
+    let inner_start = b + BEGIN.len();
+    let inner = &content[inner_start..e]; // "\n{body}\n"
+    Some(inner.trim_matches('\n').to_string())
+}
+
 /// Produce the new file content:
 /// - If `existing` is `None`, return a fresh file containing only the block.
 /// - If `existing` already contains a managed block, replace only the block body.
@@ -104,6 +118,13 @@ mod tests {
         let broken = format!("user text\n{END}\nmiddle\n{BEGIN}\nmore user text");
         let err = write_managed_block(Some(&broken), "body").unwrap_err();
         assert!(err.to_string().contains("malformed managed block"));
+    }
+
+    #[test]
+    fn extract_body_roundtrips_write() {
+        let out = write_managed_block(None, "hello body").unwrap();
+        assert_eq!(extract_managed_body(&out).as_deref(), Some("hello body"));
+        assert_eq!(extract_managed_body("no markers"), None);
     }
 
     #[test]

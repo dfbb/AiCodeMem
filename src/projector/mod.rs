@@ -36,6 +36,53 @@ fn fence_body(body: &str) -> String {
     format!("{PROJECTION_NOTICE}\n\n{body}")
 }
 
+/// standalone / project memory: aicodemem fully owns this file.
+/// Expected managed body = fence_body(cache_body).
+/// Absent or empty file: create with managed block.
+/// File has managed block: skip if body matches, rewrite if different.
+/// Non-empty file with NO managed block: refuse to overwrite (user-authored).
+/// Returns Ok(true) if written, Ok(false) if skipped.
+pub fn reconcile_owned_file(path: &Path, cache_body: &str) -> Result<bool> {
+    let want = fence_body(cache_body);
+    if path.exists() {
+        let cur = std::fs::read_to_string(path)?;
+        if !cur.is_empty() && !block::has_managed_block(&cur) {
+            anyhow::bail!("refusing to overwrite user-authored {}", path.display());
+        }
+        if block::extract_managed_body(&cur).as_deref() == Some(want.as_str()) {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing = std::fs::read_to_string(path).ok();
+    let out = block::write_managed_block(existing.as_deref(), &want)?;
+    atomic_write(path, &out)?;
+    Ok(true)
+}
+
+/// Import file (user-owned): aicodemem only manages its block.
+/// Expected block body = import_block_body (e.g. "@aicodemem.md").
+/// File has managed block with matching body: skip.
+/// Otherwise (no block, or body differs, or file absent): write/append managed block.
+/// Returns Ok(true) if written, Ok(false) if skipped.
+pub fn reconcile_import_file(path: &Path, import_block_body: &str) -> Result<bool> {
+    if path.exists() {
+        let cur = std::fs::read_to_string(path)?;
+        if block::extract_managed_body(&cur).as_deref() == Some(import_block_body) {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing = std::fs::read_to_string(path).ok();
+    let out = block::write_managed_block(existing.as_deref(), import_block_body)?;
+    atomic_write(path, &out)?;
+    Ok(true)
+}
+
 // ---------------------------------------------------------------------------
 // global_targets: the three fixed per-client targets
 // ---------------------------------------------------------------------------
@@ -280,6 +327,46 @@ mod tests {
     use crate::db::Db;
     use crate::scanner::ClientId;
     use tempfile::tempdir;
+
+    #[test]
+    fn reconcile_owned_creates_updates_and_protects() {
+        let tmp = tempdir().unwrap();
+        let p = tmp.path().join("aicodemem.md");
+        // 不存在 → 创建
+        assert!(reconcile_owned_file(&p, "digest v1").unwrap());
+        assert!(std::fs::read_to_string(&p).unwrap().contains("digest v1"));
+        assert!(std::fs::read_to_string(&p).unwrap().contains(PROJECTION_NOTICE));
+        // 一致 → 跳过
+        assert!(!reconcile_owned_file(&p, "digest v1").unwrap());
+        // body 变了 → 重写
+        assert!(reconcile_owned_file(&p, "digest v2").unwrap());
+        assert!(std::fs::read_to_string(&p).unwrap().contains("digest v2"));
+        // 被删 → 恢复（即使 cache_body 未变）
+        std::fs::remove_file(&p).unwrap();
+        assert!(reconcile_owned_file(&p, "digest v2").unwrap());
+        // 非空无标记用户文件 → 拒绝
+        let u = tmp.path().join("user.md");
+        std::fs::write(&u, "my own notes").unwrap();
+        assert!(reconcile_owned_file(&u, "x").is_err());
+        assert_eq!(std::fs::read_to_string(&u).unwrap(), "my own notes");
+    }
+
+    #[test]
+    fn reconcile_import_appends_and_preserves_user_content() {
+        let tmp = tempdir().unwrap();
+        let p = tmp.path().join("CLAUDE.md");
+        std::fs::write(&p, "# user CLAUDE\nkeep me\n").unwrap();
+        assert!(reconcile_import_file(&p, "@aicodemem.md").unwrap());
+        let c = std::fs::read_to_string(&p).unwrap();
+        assert!(c.contains("keep me"));
+        assert!(c.contains("@aicodemem.md"));
+        // 一致 → 跳过
+        assert!(!reconcile_import_file(&p, "@aicodemem.md").unwrap());
+        // 用户删坏 import 行 → 恢复
+        std::fs::write(&p, "# user CLAUDE\nkeep me\n").unwrap();
+        assert!(reconcile_import_file(&p, "@aicodemem.md").unwrap());
+        assert!(std::fs::read_to_string(&p).unwrap().contains("@aicodemem.md"));
+    }
 
     #[test]
     fn project_global_writes_block_and_is_idempotent() {

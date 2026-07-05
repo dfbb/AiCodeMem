@@ -300,7 +300,7 @@ pub fn persist_signals(
     now_ms: i64,
 ) -> Result<()> {
     let mut stmt = db.conn().prepare(
-        "INSERT INTO signals (client_id, session_id, kind, pattern, project, evidence, created_at) \
+        "INSERT OR IGNORE INTO signals (client_id, session_id, kind, pattern, project, evidence, created_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
     for s in signals {
@@ -526,6 +526,18 @@ mod persist_tests {
         persist_signals(&db, ClientId::Codex, "s2", &[], 0).unwrap();
         let n: i64 = db.conn().query_row("SELECT count(*) FROM signals", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn persist_signals_dedups_same_session_pattern() {
+        let db = Db::open_in_memory().unwrap();
+        let sig = Signal { kind: SignalKind::Rejection, pattern: "p".into(),
+            project: None, evidence: "e".into() };
+        persist_signals(&db, ClientId::ClaudeCode, "s1", std::slice::from_ref(&sig), 1).unwrap();
+        persist_signals(&db, ClientId::ClaudeCode, "s1", std::slice::from_ref(&sig), 2).unwrap();
+        let n: i64 = db.conn().query_row(
+            "SELECT count(*) FROM signals WHERE session_id='s1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "same session+pattern retried does not double-count");
     }
 }
 

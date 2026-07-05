@@ -54,6 +54,10 @@ fn run_once_inner(
 
     for item in &items {
         let signals = detect_signals(&item.messages, &settings.extract);
+        // Persist BEFORE tiering so cross-session frequency (and this very session)
+        // is visible to should_promote. INSERT OR IGNORE => retry never double-counts.
+        crate::extractor::signals::persist_signals(
+            &db, item.session.client, &item.session.session_id, &signals, now_ms)?;
         let mut has_high_freq_negative = false;
         for s in signals.iter().filter(|s| s.kind.is_negative()) {
             if should_promote(&db, s.kind, &s.pattern, s.project.as_deref(), &settings.extract)? {
@@ -63,30 +67,19 @@ fn run_once_inner(
         }
         let tier = decide_tier(&signals, has_high_freq_negative, &settings.extract);
         if matches!(tier, IngestTier::Skip) {
-            // Zero-token path: advance the cursor only (same as ingest_session Skip).
             crate::scanner::cursor::commit_ingest(&db, item.session.client, &item.session.session_id, &item.advanced)?;
             continue;
         }
         if let Some(llm) = llm {
-            // A single session's ingest failure (e.g. a malformed LLM reply)
-            // must not abort the whole pass and abandon every remaining session.
-            // On failure the cursor is left unadvanced, so the session is retried
-            // on a later pass. persist_signals runs only AFTER a successful
-            // ingest+commit, so a failed/retried session never double-counts.
             if let Err(e) = crate::extractor::ingest::ingest_session(
                 &mut db, paths, llm, item, &signals, tier, &settings.extract, now_ms) {
-                tracing::warn!(
-                    "ingest failed for {}:{} — will retry next pass: {e}",
+                tracing::warn!("ingest failed for {}:{} — will retry next pass: {e}",
                     item.session.client.as_str(), item.session.session_id);
                 continue;
             }
-            crate::extractor::signals::persist_signals(
-                &db, item.session.client, &item.session.session_id, &signals, now_ms)?;
             ingested += 1;
             if projection_signal.is_none() {
-                projection_signal = signals.iter()
-                    .find(|s| s.kind.is_negative())
-                    .map(|s| s.pattern.clone());
+                projection_signal = signals.iter().find(|s| s.kind.is_negative()).map(|s| s.pattern.clone());
             }
         }
         // No LLM configured: leave the anchor unadvanced; the session is
@@ -434,5 +427,33 @@ mod tests {
             vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))],
             Some(&FakeLlm));
         assert!(result.is_ok(), "run_once_with with promoted signal must not error: {:?}", result.err());
+    }
+
+    #[test]
+    fn current_session_counts_toward_its_own_promotion() {
+        use crate::extractor::signals::{persist_signals, Signal, SignalKind};
+        let tmp = tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        let mk = MasterKey::load_or_create(&paths.master_key()).unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        let sig = Signal { kind: SignalKind::Rejection, pattern: "wrong approach".into(),
+            project: Some("/p".into()), evidence: "e".into() };
+        // 只 seed 2 个历史会话（阈值 3）——单靠历史不够升格。
+        for i in 0..2u64 {
+            persist_signals(&db, crate::scanner::ClientId::ClaudeCode,
+                &format!("seed-{i}"), std::slice::from_ref(&sig), i as i64).unwrap();
+        }
+        drop(db);
+        let croot = tmp.path().join("claude/projects/-p");
+        std::fs::create_dir_all(&croot).unwrap();
+        let mut f = std::fs::File::create(croot.join("s.jsonl")).unwrap();
+        writeln!(f, r#"{{"type":"user","sessionId":"s","timestamp":"2020-01-01T00:00:00Z","cwd":"/p","message":{{"role":"user","content":"不对, wrong approach"}}}}"#).unwrap();
+        let settings = Settings::default();
+        let r = run_once_with(&paths, &settings, &mk, 9_000_000_000_000,
+            vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))],
+            Some(&FakeLlm));
+        assert!(r.is_ok(), "current session persist-before-tiering makes freq reach threshold: {:?}", r.err());
     }
 }

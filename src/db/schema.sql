@@ -33,6 +33,14 @@ CREATE TABLE IF NOT EXISTS signals (
 );
 CREATE INDEX IF NOT EXISTS signals_pattern_idx ON signals (kind, pattern, project);
 
+-- Spec A: 一次性历史计数收敛 —— 同一 (会话, pattern) 本不该重复计数（历史重复是
+-- ingest-后-persist bug 的产物）。建唯一索引前先去重，保留每组最小 id。
+DELETE FROM signals WHERE id NOT IN (
+  SELECT MIN(id) FROM signals GROUP BY client_id, session_id, kind, pattern
+);
+CREATE UNIQUE INDEX IF NOT EXISTS signals_dedup_idx
+  ON signals (client_id, session_id, kind, pattern);
+
 -- M5/M11: crash-consistent file-op journal (shared by ingest + lint).
 CREATE TABLE IF NOT EXISTS file_ops_journal (
   op_id      TEXT PRIMARY KEY,     -- deterministic hash (ingest) or lint+ts+hash

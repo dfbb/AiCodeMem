@@ -94,4 +94,28 @@ mod tests {
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
     }
+
+    #[test]
+    fn signals_dedup_migration_converges_counts() {
+        use rusqlite::params;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aicodemem.db");
+        // 先建一个"旧库"：只有 signals 基表、无唯一索引，插入重复行。
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE signals (id INTEGER PRIMARY KEY AUTOINCREMENT, client_id TEXT NOT NULL,\
+                 session_id TEXT NOT NULL, kind TEXT NOT NULL, pattern TEXT NOT NULL, project TEXT,\
+                 evidence TEXT, created_at INTEGER NOT NULL);").unwrap();
+            for _ in 0..3 {
+                conn.execute("INSERT INTO signals(client_id,session_id,kind,pattern,project,evidence,created_at)\
+                    VALUES ('claude_code','s1','rejection','p',NULL,'e',1)", params![]).unwrap();
+            }
+        }
+        // 再用 Db::open 应用完整 schema（含迁移）——不得报错。
+        let db = Db::open(&path).unwrap();
+        let n: i64 = db.conn().query_row(
+            "SELECT count(*) FROM signals WHERE session_id='s1' AND pattern='p'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "3 duplicate rows converge to 1 (min id kept)");
+    }
 }

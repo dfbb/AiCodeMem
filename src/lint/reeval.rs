@@ -96,10 +96,13 @@ mod tests {
     use rusqlite::params;
 
     fn add_signal(db: &Db, kind: &str, pattern: &str, at_ms: i64) {
+        // Use created_at as the session_id to satisfy the UNIQUE index
+        // (client_id, session_id, kind, pattern): each timestamp is a distinct
+        // session, which mirrors real cross-session frequency semantics.
         db.conn().execute(
             "INSERT INTO signals (client_id, session_id, kind, pattern, evidence, created_at) \
-             VALUES ('codex','s',?1,?2,'',?3)",
-            params![kind, pattern, at_ms],
+             VALUES ('codex',?1,?2,?3,'',?1)",
+            params![at_ms, kind, pattern],
         ).unwrap();
     }
 

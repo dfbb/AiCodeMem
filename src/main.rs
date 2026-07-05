@@ -26,6 +26,11 @@ enum Command {
         yes: bool,
         #[arg(long)]
         no_backup: bool,
+        /// Real-machine dry run: read real history via <config.toml>, but write
+        /// db/wiki/logs/projections under /tmp/aicodemem_test only. Never touches
+        /// ~/.aicodemem or real ~/.claude/CLAUDE.md etc.
+        #[arg(long, value_name = "CONFIG")]
+        testrun: Option<std::path::PathBuf>,
     },
     /// Web key management.
     Web {
@@ -75,12 +80,76 @@ fn confirm_reset(yes: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Real-machine dry run. Reads real client history via `from_home()` readers,
+/// but confines ALL writes to a fixed sandbox root (`/tmp/aicodemem_test`):
+/// db, wiki, logs, master key, and projections. The real `~/.aicodemem` and
+/// real per-client global files are never touched.
+fn run_testrun(config_path: &std::path::Path, color: &aicodemem::logging::ColorPolicy) -> anyhow::Result<()> {
+    use aicodemem::config::Settings;
+    use aicodemem::crypto::MasterKey;
+    use aicodemem::logging::LogLevel;
+
+    let sandbox = std::path::PathBuf::from("/tmp/aicodemem_test");
+    let paths = aicodemem::paths::Paths::new(sandbox.clone());
+    paths.ensure_layout()?;
+    // Projection sandbox mirrors real per-client dirs under paths.root/projected.
+    std::fs::create_dir_all(sandbox.join("projected"))?;
+
+    aicodemem::logging::init(LogLevel::Debug, color, &paths.log_file(), true)?;
+
+    // Load the caller-supplied test config strictly (no default-write).
+    let mut settings = Settings::load_from(config_path)?;
+
+    // Master key lives in the sandbox; encrypt the API key from $OPENROUTER_API_KEY.
+    let mk = MasterKey::load_or_create(&paths.master_key())?;
+    if let Ok(plaintext) = std::env::var("OPENROUTER_API_KEY") {
+        if !plaintext.is_empty() {
+            settings.llm.api_key_enc =
+                aicodemem::crypto::encrypt_api_key(&mk, &plaintext, "llm.api_key");
+            settings.retrieval.embedding_api_key_enc =
+                aicodemem::crypto::encrypt_api_key(&mk, &plaintext, "retrieval.embedding_api_key");
+        }
+    }
+    if settings.llm.api_key_enc.is_empty() {
+        eprintln!("warning: OPENROUTER_API_KEY not set and config has no api_key_enc — LLM calls will fail auth.");
+    }
+
+    aicodemem::wiki::init_wiki(&paths)?;
+
+    println!("== testrun ==");
+    println!("  sandbox:    {}", sandbox.display());
+    println!("  llm:        {} @ {}", settings.llm.model, settings.llm.base_url);
+    println!("  embedding:  {} @ {}", settings.retrieval.embedding_model, settings.retrieval.embedding_base_url);
+    println!("  reading real history from $HOME; writing only under sandbox");
+
+    let now_ms = now_ms();
+    let started = std::time::Instant::now();
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let use_color = color.enabled(is_tty);
+    let summary = aicodemem::daemon::run_once_testrun(&paths, &settings, &mk, now_ms)?;
+    println!("{}", aicodemem::daemon::progress::render_summary(
+        summary.sessions, summary.ingested, summary.new, started.elapsed().as_secs_f64(), use_color));
+    println!("  wiki:       {}", paths.wiki_dir().display());
+    println!("  db:         {}", paths.db().display());
+    println!("  projections:{}", sandbox.join("projected").display());
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     use aicodemem::config::Settings;
     use aicodemem::crypto::MasterKey;
     use aicodemem::logging::{ColorPolicy, LogLevel};
+
+    // Intercept `scan --testrun` BEFORE any real-home side effects: the prelude
+    // below (ensure_layout + load_or_default) would otherwise create the real
+    // ~/.aicodemem tree, violating testrun's "never touch real dirs" contract.
+    if let Command::Scan { testrun: Some(config_path), .. } = &cli.command {
+        let color = ColorPolicy::parse("auto")?;
+        return run_testrun(config_path, &color);
+    }
+
     let paths = aicodemem::paths::Paths::from_home()?;
     paths.ensure_layout()?;
     let settings = Settings::load_or_default(&paths.settings_toml())?;
@@ -103,7 +172,8 @@ fn main() -> anyhow::Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(aicodemem::daemon::run_daemon(paths, settings, true))?;
         }
-        Command::Scan { once, reset, yes, no_backup } => {
+        Command::Scan { once, reset, yes, no_backup, testrun: _ } => {
+            // testrun is intercepted at the top of main(); unreachable here.
             aicodemem::logging::init(level, &color, &paths.log_file(), true)?;
             let now_ms = now_ms();
             if reset {

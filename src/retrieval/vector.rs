@@ -206,7 +206,12 @@ pub fn build_embedder(
                 model: cfg.embedding_model.clone(),
                 api_key,
                 dim,
-                client: reqwest::blocking::Client::new(),
+                // See openai.rs: disable idle keep-alive reuse to avoid
+                // "unexpected EOF" on a provider-closed pooled connection.
+                client: reqwest::blocking::Client::builder()
+                    .pool_max_idle_per_host(0)
+                    .build()
+                    .expect("build blocking reqwest client"),
             })))
         }
         _ => Ok(None),

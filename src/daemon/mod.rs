@@ -26,6 +26,21 @@ pub fn run_once_with(
     readers: Vec<Box<dyn HistoryReader>>,
     llm: Option<&dyn LlmClient>,
 ) -> Result<ScanSummary> {
+    run_once_inner(paths, settings, _mk, now_ms, readers, llm, None)
+}
+
+/// Core one-pass body. `projection_home` overrides where global projections are
+/// written; `None` uses the real `$HOME` (production). `scan --testrun` passes a
+/// sandbox dir so it never touches real `~/.claude/CLAUDE.md` etc.
+fn run_once_inner(
+    paths: &Paths,
+    settings: &Settings,
+    _mk: &MasterKey,
+    now_ms: i64,
+    readers: Vec<Box<dyn HistoryReader>>,
+    llm: Option<&dyn LlmClient>,
+    projection_home: Option<std::path::PathBuf>,
+) -> Result<ScanSummary> {
     let mut db = Db::open(&paths.db())?;
     // Crash recovery first.
     crate::wiki::journal::recover_pending(&mut db, paths)?;
@@ -50,15 +65,25 @@ pub fn run_once_with(
             continue;
         }
         if let Some(llm) = llm {
-            // Persist signals AFTER confirming we will ingest, so a failed/
-            // LLM-absent pass cannot duplicate signals on the next retry.
+            // A single session's ingest failure (e.g. a malformed LLM reply)
+            // must not abort the whole pass and abandon every remaining session.
+            // On failure the cursor is left unadvanced, so the session is retried
+            // on a later pass. persist_signals runs only AFTER a successful
+            // ingest+commit, so a failed/retried session never double-counts.
+            if let Err(e) = crate::extractor::ingest::ingest_session(
+                &mut db, paths, llm, item, &signals, tier, now_ms) {
+                tracing::warn!(
+                    "ingest failed for {}:{} — will retry next pass: {e}",
+                    item.session.client.as_str(), item.session.session_id);
+                continue;
+            }
             crate::extractor::signals::persist_signals(
                 &db, item.session.client, &item.session.session_id, &signals, now_ms)?;
-            crate::extractor::ingest::ingest_session(&mut db, paths, llm, item, &signals, tier, now_ms)?;
             ingested += 1;
 
             // Run projections: project wiki index to global per-client targets.
-            let home = std::env::var("HOME").ok().map(std::path::PathBuf::from);
+            let home = projection_home.clone()
+                .or_else(|| std::env::var("HOME").ok().map(std::path::PathBuf::from));
             if let Some(home) = home {
                 let body = std::fs::read_to_string(paths.wiki_dir().join("index.md"))
                     .unwrap_or_default();
@@ -104,6 +129,31 @@ pub fn run_once(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64)
     });
     run_once_with(paths, settings, mk, now_ms, readers,
         llm.as_ref().map(|l| l as &dyn LlmClient))
+}
+
+/// `scan --testrun`: read REAL machine history via `from_home()` readers, but
+/// write everything (db, wiki, logs) under `paths` (a sandbox root) and redirect
+/// global projections into `paths.root` so no real `~/.claude/CLAUDE.md`,
+/// `~/.codex/AGENTS.md`, etc. are ever touched.
+pub fn run_once_testrun(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64) -> Result<ScanSummary> {
+    let mut readers: Vec<Box<dyn HistoryReader>> = Vec::new();
+    if settings.scan.clients.iter().any(|c| c == "claude_code") {
+        if let Ok(r) = crate::scanner::claude_code::ClaudeCodeReader::from_home() { readers.push(Box::new(r)); }
+    }
+    if settings.scan.clients.iter().any(|c| c == "codex") {
+        if let Ok(r) = crate::scanner::codex::CodexReader::from_home() { readers.push(Box::new(r)); }
+    }
+    if settings.scan.clients.iter().any(|c| c == "opencode") {
+        if let Ok(Some(r)) = crate::scanner::opencode::OpenCodeReader::from_home() { readers.push(Box::new(r)); }
+    }
+    let llm = crate::llm::build_client(&settings.llm, mk).ok().map(|inner| {
+        crate::extractor::ingest::WithDefaultModel { inner, model: settings.llm.model.clone() }
+    });
+    // Projections land under the sandbox root (paths.root/projected/{.claude,...}).
+    let projection_home = paths.root.join("projected");
+    run_once_inner(paths, settings, mk, now_ms, readers,
+        llm.as_ref().map(|l| l as &dyn LlmClient),
+        Some(projection_home))
 }
 
 /// The resident loop: spawn the web server, then scan on an interval, with an

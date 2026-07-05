@@ -142,6 +142,14 @@ impl Settings {
         Ok(s)
     }
 
+    /// Load strictly from an existing file (no default-write fallback). Used by
+    /// `scan --testrun <config.toml>` where a missing file is an error.
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("read {}", path.display()))?;
+        toml::from_str(&text).context("parse testrun config")
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self).context("serialize settings")?;
         write_0600_atomic(path, text.as_bytes())

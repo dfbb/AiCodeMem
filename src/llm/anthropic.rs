@@ -20,6 +20,9 @@ impl AnthropicClient {
     pub fn new(base_url: String, api_key: String, model: String) -> Self {
         let http = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(300))
+            // See openai.rs: providers close idle keep-alive sockets, so a reused
+            // dead connection fails mid-response. Fresh connection per request.
+            .pool_max_idle_per_host(0)
             .build()
             .expect("build blocking reqwest client");
         Self { base_url, api_key, model, http }

@@ -388,6 +388,89 @@ pub fn finalize_ops(paths: &Paths, ops: Vec<FileOp>, source: &str) -> Result<Vec
     Ok(out)
 }
 
+/// 准备段产物：一个 session 完成 db 侧工作后、供并发 chat + 提交段消费的全部数据。
+pub struct PreparedSession {
+    pub item: ScanItem,
+    pub signals: Vec<Signal>,
+    pub tier: IngestTier,
+    pub has_promoted_negative: bool,
+    pub prompt: IngestPrompt,
+    pub range: (i64, i64),
+    pub op_id: String,
+    pub source: String,
+}
+
+/// 准备段（占 db）：计算 range/op_id/source（依赖旧 cursor + item.advanced）、
+/// promotion 快照、读 wiki seed、建拆分 prompt。调用方须已确保 tier != Skip 且
+/// llm 存在（Skip / llm=None 不走这里，见 daemon 编排）。
+pub fn prepare_ingest(
+    db: &Db,
+    paths: &Paths,
+    item: ScanItem,
+    signals: Vec<Signal>,
+    tier: IngestTier,
+    extract: &ExtractSettings,
+) -> Result<PreparedSession> {
+    let client = item.session.client;
+    let session_id = item.session.session_id.clone();
+
+    wiki::init_wiki(paths)?;
+    let old = cursor::load(db, client, &session_id)?;
+    // Ingest range for the deterministic op_id and provenance line. Byte-offset
+    // clients use last_byte_offset; seq-cursor clients (opencode) keep offset
+    // at 0 and use last_rowid — max() picks whichever the client advances, so
+    // successive batches of the same session never collide on op_id.
+    let range = (
+        old.last_byte_offset.max(old.last_rowid),
+        item.advanced.last_byte_offset.max(item.advanced.last_rowid),
+    );
+    let op_id = journal::op_id_for_ingest(client, &session_id, range);
+    let source = source_line(client, &session_id, range);
+
+    // promotion 快照：此刻（本 session signals 已 persist、后续 session 尚未）判定。
+    let mut has_promoted_negative = false;
+    for s in signals.iter().filter(|s| s.kind.is_negative()) {
+        if should_promote(db, s.kind, &s.pattern, s.project.as_deref(), extract)? {
+            has_promoted_negative = true;
+            break;
+        }
+    }
+
+    let index_md = std::fs::read_to_string(paths.wiki_dir().join("index.md"))?;
+    let schema_md = std::fs::read_to_string(paths.wiki_dir().join("schema.md"))?;
+    let prompt = build_ingest_prompt(
+        &item.messages, &signals, &index_md, &schema_md, tier, extract.ingest_max_prompt_chars);
+
+    Ok(PreparedSession { item, signals, tier, has_promoted_negative, prompt, range, op_id, source })
+}
+
+/// 提交段（占 &mut Db）：解析 ops → 用快照做 promotion → finalize（用存好的 source）
+/// → 原子提交（用存好的 op_id 与原 item.advanced 推进 cursor）。返回写入的 wiki 路径。
+pub fn commit_ingest_result(
+    db: &mut Db,
+    paths: &Paths,
+    prepared: &PreparedSession,
+    resp: &crate::llm::ChatResponse,
+    now_ms: i64,
+) -> Result<Vec<String>> {
+    let client = prepared.item.session.client;
+    let session_id = prepared.item.session.session_id.clone();
+
+    let mut ops = parse_ops(&resp.content)?;
+    enforce_pitfall_promotion(&mut ops, prepared.has_promoted_negative);
+    let ops = finalize_ops(paths, ops, &prepared.source)?;
+    let written: Vec<String> = ops.iter().map(|op| match op {
+        FileOp::Upsert { path, .. } => path.clone(),
+        FileOp::Append { path, .. } => path.clone(),
+    }).collect();
+    journal::commit_file_ops(
+        db, paths, &prepared.op_id, "ingest", &ops,
+        Some((client, session_id, prepared.item.advanced.clone())),
+        now_ms,
+    )?;
+    Ok(written)
+}
+
 /// Full ingest for one complete session at the decided tier. Skip = advance
 /// the cursor only (zero tokens, design doc line 378). Light/Full = redacted
 /// prompt -> LLM ops -> promotion enforcement -> finalize -> journal commit
@@ -406,58 +489,13 @@ pub fn ingest_session(
 ) -> Result<Vec<String>> {
     let client = item.session.client;
     let session_id = item.session.session_id.clone();
-
     if tier == IngestTier::Skip {
         cursor::commit_ingest(&*db, client, &session_id, &item.advanced)?;
         return Ok(Vec::new());
     }
-
-    wiki::init_wiki(paths)?;
-    let old = cursor::load(&*db, client, &session_id)?;
-    // Ingest range for the deterministic op_id and provenance line. Byte-offset
-    // clients use last_byte_offset; seq-cursor clients (opencode) keep offset
-    // at 0 and use last_rowid — max() picks whichever the client advances, so
-    // successive batches of the same session never collide on op_id.
-    let range = (
-        old.last_byte_offset.max(old.last_rowid),
-        item.advanced.last_byte_offset.max(item.advanced.last_rowid),
-    );
-    let op_id = journal::op_id_for_ingest(client, &session_id, range);
-
-    let index_md = std::fs::read_to_string(paths.wiki_dir().join("index.md"))?;
-    let schema_md = std::fs::read_to_string(paths.wiki_dir().join("schema.md"))?;
-    let prompt = build_ingest_prompt(
-        &item.messages, signals, &index_md, &schema_md, tier, extract.ingest_max_prompt_chars);
-
-    let resp = llm.chat(&build_ingest_chat_request(&prompt))?;
-    let mut ops = parse_ops(&resp.content)?;
-
-    let mut has_promoted = false;
-    for s in signals.iter().filter(|s| s.kind.is_negative()) {
-        if should_promote(&*db, s.kind, &s.pattern, s.project.as_deref(), extract)? {
-            has_promoted = true;
-            break;
-        }
-    }
-    enforce_pitfall_promotion(&mut ops, has_promoted);
-
-    let source = source_line(client, &session_id, range);
-    let ops = finalize_ops(paths, ops, &source)?;
-    // Capture the wiki-relative path each op touches, for diagnostics upstream.
-    let written: Vec<String> = ops.iter().map(|op| match op {
-        FileOp::Upsert { path, .. } => path.clone(),
-        FileOp::Append { path, .. } => path.clone(),
-    }).collect();
-    journal::commit_file_ops(
-        db,
-        paths,
-        &op_id,
-        "ingest",
-        &ops,
-        Some((client, session_id, item.advanced.clone())),
-        now_ms,
-    )?;
-    Ok(written)
+    let prepared = prepare_ingest(db, paths, item.clone(), signals.to_vec(), tier, extract)?;
+    let resp = llm.chat(&build_ingest_chat_request(&prepared.prompt))?;
+    commit_ingest_result(db, paths, &prepared, &resp, now_ms)
 }
 
 /// Adapter for M14: wraps a configured client and fills `ChatRequest.model`
@@ -885,5 +923,41 @@ mod session_tests {
             .chat(&ChatRequest { model: String::new(), messages: vec![ChatMessage { role: "user".into(), content: "x".into() }] })
             .unwrap();
         assert_eq!(*wrapped.inner.0.lock().unwrap(), "gpt-4o");
+    }
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use super::*;
+    use crate::scanner::{ClientId, Cursor, Message, Role, SessionRef, SessionState};
+    use crate::scanner::run::ScanItem;
+    use tempfile::tempdir;
+
+    #[test]
+    fn prepare_computes_range_op_id_source_matching_serial() {
+        let tmp = tempdir().unwrap();
+        let paths = crate::paths::Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        let db = crate::db::Db::open(&paths.db()).unwrap();
+
+        let advanced = Cursor { last_byte_offset: 100, ..Default::default() };
+        let item = ScanItem {
+            session: SessionRef { client: ClientId::ClaudeCode, session_id: "s1".into(),
+                path: tmp.path().join("s.jsonl") },
+            messages: vec![Message { role: Role::User, text: "hi".into(), timestamp_ms: 0,
+                tool_use: None, tool_result: None, cwd: None }],
+            advanced: advanced.clone(),
+            state: SessionState::Complete,
+        };
+        let extract = crate::config::ExtractSettings::default();
+        let prep = prepare_ingest(&db, &paths, item, vec![],
+            crate::extractor::tiering::IngestTier::Full, &extract).unwrap();
+
+        // range = (旧 cursor max=0, advanced max=100)
+        assert_eq!(prep.range, (0, 100));
+        // op_id / source 与直接调用底层函数一致（幂等锚点）
+        assert_eq!(prep.op_id,
+            crate::wiki::journal::op_id_for_ingest(ClientId::ClaudeCode, "s1", (0, 100)));
+        assert_eq!(prep.source, source_line(ClientId::ClaudeCode, "s1", (0, 100)));
     }
 }

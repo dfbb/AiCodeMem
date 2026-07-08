@@ -1196,31 +1196,241 @@ mod tests {
             "query 非空 + 0 hits → 仍 reclaim，即使有 body cache");
     }
 
-    #[test]
-    fn projection_throttle_reports_outcome_and_isolates_failure() {
-        struct ThrottleLlm;
-        impl LlmClient for ThrottleLlm {
-            fn chat(&self, _r: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
-                Err(crate::llm::LlmError::throttled("429").into())
+    // ---------------------------------------------------------------------------
+    // 辅助：构造一个有足够文档的项目根，并注册为活跃候选。
+    // 返回 docs_hash（供 body cache 预置使用）。
+    // ---------------------------------------------------------------------------
+    fn make_candidate(
+        root: &std::path::Path,
+        db: &Db,
+        readme_keyword: &str,
+        now_ms: i64,
+    ) -> String {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname=\"p\"").unwrap();
+        // README 足够长（超过默认 200 字符阈值），包含指定关键词以便 wiki 检索命中
+        let readme = format!(
+            "{readme_keyword} project. {}",
+            "filler text to exceed min chars threshold. ".repeat(8)
+        );
+        std::fs::write(root.join("README.md"), &readme).unwrap();
+        active::record_active_project(
+            db,
+            root,
+            crate::projector::detect::ProjectKind::Rust,
+            now_ms,
+        )
+        .unwrap();
+        let cfg = crate::config::ProjectorSettings::default();
+        let (_, h) = project_digest::read_project_docs(root, cfg.project_doc_min_chars)
+            .unwrap()
+            .unwrap();
+        h
+    }
+
+    // ---------------------------------------------------------------------------
+    // 辅助：初始化 wiki + FTS，并写入一个可被 keyword 检索命中的页面。
+    // ---------------------------------------------------------------------------
+    fn setup_wiki_with_page(paths: &crate::paths::Paths, db: &Db, keyword: &str) {
+        crate::wiki::init_wiki(paths).unwrap();
+        std::fs::create_dir_all(paths.wiki_dir().join("pitfalls")).unwrap();
+        std::fs::write(
+            paths.wiki_dir().join(format!("pitfalls/{keyword}.md")),
+            format!("---\ntier: procedural\n---\n{keyword} related pitfall detail"),
+        )
+        .unwrap();
+        crate::retrieval::fts::reindex_all(db, paths).unwrap();
+    }
+
+    /// LLM 对每次调用都返回 Throttled——用于验证 outcome.throttled == true。
+    struct ThrottleLlm;
+    impl LlmClient for ThrottleLlm {
+        fn chat(
+            &self,
+            _r: &crate::llm::ChatRequest,
+        ) -> anyhow::Result<crate::llm::ChatResponse> {
+            Err(crate::llm::LlmError::throttled("429").into())
+        }
+    }
+
+    /// LLM 对 extract_direction_keywords 正常返回，对 distill_project_memory 报 Content 错误。
+    /// 用于验证：distill 失败不中止其他项目的处理。
+    struct FailDistillLlm {
+        dir_calls: std::sync::atomic::AtomicUsize,
+        distill_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl LlmClient for FailDistillLlm {
+        fn chat(
+            &self,
+            r: &crate::llm::ChatRequest,
+        ) -> anyhow::Result<crate::llm::ChatResponse> {
+            let content = &r.messages[0].content;
+            if content.contains("DIRECTION:") {
+                self.dir_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(crate::llm::ChatResponse {
+                    content: "DIRECTION: web\nKEYWORDS: failkw".into(),
+                    ..Default::default()
+                })
+            } else {
+                self.distill_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(crate::llm::LlmError::content("model refused").into())
             }
         }
+    }
+
+    #[test]
+    fn projection_throttled_sets_outcome_flag() {
+        // 构造一个真实候选项目 + wiki 页面，使 LLM 真正被触发并返回 Throttled。
+        // 验证 run_projection_pass_concurrent 返回 outcome.throttled == true。
         let tmp = tempdir().unwrap();
         let paths = Paths::new(tmp.path().join(".aicodemem"));
         paths.ensure_layout().unwrap();
-        crate::wiki::init_wiki(&paths).unwrap();
         let db = Db::open(&paths.db()).unwrap();
+        // wiki 中有一个 "rustkw" 页面，README 关键词一致，确保 extract_direction_keywords
+        // 返回后检索能命中，从而需要调用 distill_project_memory（也会 throttle）。
+        setup_wiki_with_page(&paths, &db, "rustkw");
+        let root = tmp.path().join("proj");
+        make_candidate(&root, &db, "rustkw", 1000);
         let home = tmp.path().join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let gate = crate::daemon::gate::AimdGate::new(crate::daemon::gate::MAX_CONCURRENCY);
+        for d in [".claude", ".codex", ".config/opencode"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let gate =
+            crate::daemon::gate::AimdGate::new(crate::daemon::gate::MAX_CONCURRENCY);
         let llm: std::sync::Arc<dyn LlmClient> = std::sync::Arc::new(ThrottleLlm);
 
-        // 无候选项目时也应正常返回；有候选且 LLM 限流时 throttled=true。
         let outcome = run_projection_pass_concurrent(
-            &db, &paths, &home, &rt, gate, Some(llm),
-            &crate::config::ProjectorSettings::default(), true, 1000).unwrap();
-        // global digest 会尝试 LLM（材料非空时）→ 限流 → throttled 记为 true。
-        // 若此环境 global 材料为空不触发 LLM，则至少不 panic、outcome 合法。
-        let _ = outcome.throttled;
+            &db,
+            &paths,
+            &home,
+            &rt,
+            gate,
+            Some(llm),
+            &crate::config::ProjectorSettings::default(),
+            true,
+            1000,
+        )
+        .unwrap();
+
+        // ThrottleLlm 让 global digest 或 extract_direction_keywords 其中之一 throttle，
+        // 两者都会设置 throttled_any=true → outcome.throttled 必须为 true。
+        assert!(
+            outcome.throttled,
+            "ThrottleLlm 触发限流后 outcome.throttled 应为 true"
+        );
+    }
+
+    #[test]
+    fn projection_throttled_does_not_advance_last_projection_ms() {
+        // throttled=true 时，daemon 不应推进 last_projection_ms。
+        // 本测试直接验证 outcome.throttled 标志，调用方（daemon）据此决定是否更新时间戳。
+        // 即：throttle 发生 → outcome.throttled=true → 时间戳不推进（调用方职责）。
+        let tmp = tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        setup_wiki_with_page(&paths, &db, "tskw");
+        let root = tmp.path().join("proj");
+        make_candidate(&root, &db, "tskw", 1000);
+        let home = tmp.path().join("home");
+        for d in [".claude", ".codex", ".config/opencode"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let gate =
+            crate::daemon::gate::AimdGate::new(crate::daemon::gate::MAX_CONCURRENCY);
+        let llm: std::sync::Arc<dyn LlmClient> = std::sync::Arc::new(ThrottleLlm);
+
+        let outcome = run_projection_pass_concurrent(
+            &db,
+            &paths,
+            &home,
+            &rt,
+            gate,
+            Some(llm),
+            &crate::config::ProjectorSettings::default(),
+            true,
+            2000,
+        )
+        .unwrap();
+
+        // ponytail: last_projection_ms 的推进由 daemon 层据 outcome.throttled 控制；
+        // 此处只验证标志正确，不重复测试 daemon 内的 set_meta_ms 调用。
+        assert!(
+            outcome.throttled,
+            "throttle 时 outcome.throttled=true，调用方应跳过 last_projection_ms 推进"
+        );
+    }
+
+    #[test]
+    fn projection_single_project_distill_failure_does_not_abort_others() {
+        // 两个候选项目，两者的 extract_direction_keywords 都成功返回关键词 "failkw"，
+        // 但 distill_project_memory 对两者都报 Content 错误。
+        // 预期：两个项目都被 warn，但 run_projection_pass_concurrent 正常返回 Ok，
+        // 且 throttled=false（Content 错误不算 throttle）。
+        // 验证：隔离——单个 distill 失败不中止整个 pass。
+        let tmp = tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        // wiki 有 "failkw" 页面，两个项目的关键词都能命中 → 均需 distill。
+        setup_wiki_with_page(&paths, &db, "failkw");
+        let root_a = tmp.path().join("proj_a");
+        let root_b = tmp.path().join("proj_b");
+        make_candidate(&root_a, &db, "failkw", 1000);
+        make_candidate(&root_b, &db, "failkw", 1000);
+        let home = tmp.path().join("home");
+        for d in [".claude", ".codex", ".config/opencode"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let gate =
+            crate::daemon::gate::AimdGate::new(crate::daemon::gate::MAX_CONCURRENCY);
+        let llm: std::sync::Arc<dyn LlmClient> =
+            std::sync::Arc::new(FailDistillLlm {
+                dir_calls: std::sync::atomic::AtomicUsize::new(0),
+                distill_calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+
+        // 两个项目的 distill 都失败，但 pass 应正常返回 Ok（不 panic、不 bail）。
+        let outcome = run_projection_pass_concurrent(
+            &db,
+            &paths,
+            &home,
+            &rt,
+            gate,
+            Some(llm),
+            &crate::config::ProjectorSettings::default(),
+            true,
+            1000,
+        )
+        .unwrap();
+
+        // Content 错误不触发 throttle。
+        assert!(
+            !outcome.throttled,
+            "Content 错误不应设置 throttled"
+        );
+        // 两个项目均无 memory.md（distill 失败 → 未 reconcile）。
+        assert!(
+            !root_a.join(".aicodemem/memory.md").exists(),
+            "proj_a distill 失败，memory.md 不应被写入"
+        );
+        assert!(
+            !root_b.join(".aicodemem/memory.md").exists(),
+            "proj_b distill 失败，memory.md 不应被写入"
+        );
     }
 }

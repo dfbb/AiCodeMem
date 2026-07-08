@@ -33,7 +33,8 @@ impl AnthropicClient {
 }
 
 /// Build the JSON body: hoist a leading `system` message to the top-level
-/// `system` field; only user/assistant turns go in `messages`.
+/// `system` field as a content block array with cache_control:ephemeral for
+/// prefix caching; only user/assistant turns go in `messages`.
 pub fn build_anthropic_body(req: &ChatRequest) -> Value {
     let mut system: Option<String> = None;
     let mut messages: Vec<Value> = Vec::new();
@@ -54,7 +55,9 @@ pub fn build_anthropic_body(req: &ChatRequest) -> Value {
         "messages": messages,
     });
     if let Some(sys) = system {
-        body["system"] = Value::String(sys);
+        body["system"] = json!([
+            { "type": "text", "text": sys, "cache_control": { "type": "ephemeral" } }
+        ]);
     }
     body
 }
@@ -126,7 +129,9 @@ mod tests {
         };
         let body = build_anthropic_body(&req);
         assert_eq!(body["model"], "claude-sonnet-4");
-        assert_eq!(body["system"], "be terse");
+        // system 现在是 content block 数组，带 cache_control
+        assert_eq!(body["system"][0]["text"], "be terse");
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert!(body["max_tokens"].is_number());
         // only the user message remains in messages
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
@@ -157,6 +162,26 @@ mod tests {
     fn parse_errors_when_no_text_blocks() {
         let body = serde_json::json!({ "content": [] });
         assert!(parse_anthropic_response(&body).is_err());
+    }
+
+    #[test]
+    fn system_becomes_content_block_with_cache_control() {
+        let req = ChatRequest {
+            model: "claude-sonnet-4".into(),
+            messages: vec![
+                ChatMessage { role: "system".into(), content: "STABLE PREFIX".into() },
+                ChatMessage { role: "user".into(), content: "the transcript".into() },
+            ],
+        };
+        let body = build_anthropic_body(&req);
+        // system 是数组，首元素带 cache_control: ephemeral
+        let sys = body["system"].as_array().expect("system is array");
+        assert_eq!(sys[0]["type"], "text");
+        assert_eq!(sys[0]["text"], "STABLE PREFIX");
+        assert_eq!(sys[0]["cache_control"]["type"], "ephemeral");
+        // user 仍在 messages，不带 cache_control
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "the transcript");
     }
 
     #[test]

@@ -291,4 +291,19 @@ mod tests {
         assert_eq!(resp.usage.input_tokens, 0);
         assert_eq!(resp.usage.output_tokens, 0);
     }
+
+    #[test]
+    fn openai_body_keeps_system_first_for_prefix_caching() {
+        let req = ChatRequest {
+            model: "gpt-4o".into(),
+            messages: vec![
+                ChatMessage { role: "system".into(), content: "STABLE PREFIX".into() },
+                ChatMessage { role: "user".into(), content: "the transcript".into() },
+            ],
+        };
+        let body = build_openai_body(&req, false);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], "STABLE PREFIX");
+        assert_eq!(body["messages"][1]["role"], "user");
+    }
 }

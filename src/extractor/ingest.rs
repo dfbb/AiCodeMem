@@ -173,6 +173,19 @@ pub fn build_ingest_prompt(
     IngestPrompt { stable_prefix: prefix, variable_suffix: suffix }
 }
 
+/// 把拆分的 prompt 组装为标准两条-message 的 ChatRequest：
+/// system=稳定前缀、user=可变后缀。各 provider 的 body builder 据此产出最优布局
+/// （OpenAI 连续前缀命中自动 caching；Anthropic 把 system 标 cache_control）。
+pub fn build_ingest_chat_request(prompt: &IngestPrompt) -> ChatRequest {
+    ChatRequest {
+        model: String::new(),
+        messages: vec![
+            ChatMessage { role: "system".into(), content: prompt.stable_prefix.clone() },
+            ChatMessage { role: "user".into(), content: prompt.variable_suffix.clone() },
+        ],
+    }
+}
+
 /// Extract the top-level JSON array from an LLM reply. Starts at the first `[`
 /// and scans with bracket-depth + string-state tracking to find its MATCHING
 /// close, so trailing prose (even prose containing `[...]`, e.g. a markdown
@@ -416,15 +429,7 @@ pub fn ingest_session(
     let prompt = build_ingest_prompt(
         &item.messages, signals, &index_md, &schema_md, tier, extract.ingest_max_prompt_chars);
 
-    let resp = llm.chat(&ChatRequest {
-        // Left empty on purpose: the daemon (M14) wraps its configured client
-        // in `WithDefaultModel`, which fills this from `LlmSettings.model`.
-        model: String::new(),
-        messages: vec![
-            ChatMessage { role: "system".into(), content: prompt.stable_prefix },
-            ChatMessage { role: "user".into(), content: prompt.variable_suffix },
-        ],
-    })?;
+    let resp = llm.chat(&build_ingest_chat_request(&prompt))?;
     let mut ops = parse_ops(&resp.content)?;
 
     let mut has_promoted = false;

@@ -141,6 +141,14 @@ impl LlmClient for Box<dyn LlmClient> {
     }
 }
 
+/// Forwarding impl so `Arc<dyn LlmClient>` itself satisfies `LlmClient` — allows
+/// wrapping in `MeteredLlm<Arc<dyn LlmClient>>` for shared ownership across threads.
+impl LlmClient for std::sync::Arc<dyn LlmClient> {
+    fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+        (**self).chat(req)
+    }
+}
+
 /// Build the configured client, decrypting `api_key_enc` via the master key.
 /// The decrypted key is moved into the client and never logged. An empty
 /// `api_key_enc` yields an empty key (local endpoints may need none).

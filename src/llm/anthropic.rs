@@ -1,6 +1,6 @@
 //! Anthropic native Messages API client. Blocking `reqwest`. Plain text only
 //! (no tools / structured output for M4).
-use crate::llm::{ChatRequest, ChatResponse, LlmClient};
+use crate::llm::{ChatRequest, ChatResponse, LlmClient, TokenUsage};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
@@ -75,7 +75,15 @@ pub fn parse_anthropic_response(body: &Value) -> Result<ChatResponse> {
     if text.is_empty() {
         return Err(anyhow!("anthropic response had no text blocks"));
     }
-    Ok(ChatResponse { content: text })
+    Ok(ChatResponse { content: text, usage: parse_anthropic_usage(body) })
+}
+
+/// Extract the `usage` block (`input_tokens` / `output_tokens`). Absent or
+/// malformed usage degrades to zeros — diagnostics only, never control flow.
+pub fn parse_anthropic_usage(body: &Value) -> TokenUsage {
+    let usage = body.get("usage");
+    let get = |k: &str| usage.and_then(|u| u.get(k)).and_then(|v| v.as_u64()).unwrap_or(0);
+    TokenUsage { input_tokens: get("input_tokens"), output_tokens: get("output_tokens") }
 }
 
 impl LlmClient for AnthropicClient {
@@ -139,5 +147,16 @@ mod tests {
     fn parse_errors_when_no_text_blocks() {
         let body = serde_json::json!({ "content": [] });
         assert!(parse_anthropic_response(&body).is_err());
+    }
+
+    #[test]
+    fn parse_usage_reads_input_and_output_tokens() {
+        let body = serde_json::json!({
+            "content": [ { "type": "text", "text": "x" } ],
+            "usage": { "input_tokens": 900, "output_tokens": 210 }
+        });
+        let resp = parse_anthropic_response(&body).unwrap();
+        assert_eq!(resp.usage.input_tokens, 900);
+        assert_eq!(resp.usage.output_tokens, 210);
     }
 }

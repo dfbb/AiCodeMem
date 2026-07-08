@@ -40,11 +40,18 @@ pub struct ScanSettings {
     pub interval_secs: u64,
     pub quiet_period_secs: u64,
     pub clients: Vec<String>,
+    /// Max consecutive ingest failures before a session is permanently shelved
+    /// (stops re-sending it to the LLM every pass). Reset on any success.
+    pub max_ingest_retries: u32,
+    /// Base backoff between failed-ingest retries; doubles each failure, capped
+    /// at 24h. A session is not retried until this window elapses.
+    pub ingest_retry_base_secs: u64,
 }
 impl Default for ScanSettings {
     fn default() -> Self {
         Self { interval_secs: 300, quiet_period_secs: 14400,
-                clients: vec!["claude_code".into(), "codex".into(), "opencode".into()] }
+                clients: vec!["claude_code".into(), "codex".into(), "opencode".into()],
+                max_ingest_retries: 5, ingest_retry_base_secs: 300 }
     }
 }
 
@@ -56,12 +63,19 @@ pub struct ExtractSettings {
     pub negative_signal_promote_threshold: u32,
     pub ingest_tier_skip_max_signals: u32,
     pub ingest_tier_full_min_signals: u32,
+    /// Hard ceiling on total transcript chars fed into one ingest prompt. A huge
+    /// session (thousands of messages) otherwise blows past the model's context
+    /// limit and the request fails on EVERY retry (pure waste). Once the running
+    /// transcript exceeds this, remaining messages are dropped with a marker.
+    /// ~600k chars ≈ 150k tokens — generous for real sessions, safe under a 1M
+    /// context window.
+    pub ingest_max_prompt_chars: usize,
 }
 impl Default for ExtractSettings {
     fn default() -> Self {
         Self { repeated_command_threshold: 3, retry_storm_threshold: 5,
                 negative_signal_promote_threshold: 3, ingest_tier_skip_max_signals: 0,
-                ingest_tier_full_min_signals: 4 }
+                ingest_tier_full_min_signals: 4, ingest_max_prompt_chars: 600_000 }
     }
 }
 

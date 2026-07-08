@@ -31,6 +31,13 @@ enum Command {
         /// ~/.aicodemem or real ~/.claude/CLAUDE.md etc.
         #[arg(long, value_name = "CONFIG")]
         testrun: Option<std::path::PathBuf>,
+        /// (testrun only) Process ONLY sessions whose `client:session_id`
+        /// identifier contains one of these comma-separated substrings — the
+        /// exact strings the ingest warning logs (e.g. `claude_code:fd25abd8-...`
+        /// or a bare session id). Bypasses retry backoff so shelved failures
+        /// re-run immediately. Combine with `--clean` to force a fresh ingest.
+        #[arg(long, value_name = "FILTER")]
+        session: Option<String>,
     },
     /// Web key management.
     Web {
@@ -88,7 +95,11 @@ fn confirm_reset(yes: bool) -> anyhow::Result<()> {
 /// The sandbox lives under $HOME, not /tmp: a fixed path in the world-writable
 /// /tmp could be pre-created as a symlink by another local user, redirecting
 /// the master key and session-derived data to a location they control.
-fn run_testrun(config_path: &std::path::Path, color: &aicodemem::logging::ColorPolicy) -> anyhow::Result<()> {
+fn run_testrun(
+    config_path: &std::path::Path,
+    color: &aicodemem::logging::ColorPolicy,
+    session_filter: Option<&str>,
+) -> anyhow::Result<()> {
     use aicodemem::config::Settings;
     use aicodemem::crypto::MasterKey;
     use aicodemem::logging::LogLevel;
@@ -132,12 +143,58 @@ fn run_testrun(config_path: &std::path::Path, color: &aicodemem::logging::ColorP
     println!("  llm:        {} @ {}", settings.llm.model, settings.llm.base_url);
     println!("  embedding:  {} @ {}", settings.retrieval.embedding_model, settings.retrieval.embedding_base_url);
     println!("  reading real history from $HOME; writing only under sandbox");
+    if let Some(f) = session_filter {
+        println!("  session filter: only sessions matching '{f}' (backoff bypassed)");
+    }
 
     let now_ms = now_ms();
     let started = std::time::Instant::now();
     let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let use_color = color.enabled(is_tty);
-    let summary = aicodemem::daemon::run_once_testrun(&paths, &settings, &mk, now_ms)?;
+
+    // Live per-session progress: printed as each session finishes so a long run
+    // (many sessions × slow LLM) shows steady output instead of one final dump.
+    println!();
+    println!("  scanning sessions (live):");
+    let on_session = |s: &aicodemem::daemon::SessionScan, i: usize, n: usize,
+                      d: &aicodemem::llm::LlmMetrics| {
+        use aicodemem::daemon::SessionOutcome;
+        let (mark, extra) = match &s.outcome {
+            SessionOutcome::Ingested => ("ingested", String::new()),
+            SessionOutcome::Skipped => ("skipped ", String::new()),
+            SessionOutcome::Failed(why) => ("FAILED  ", format!("  reason: {why}")),
+        };
+        println!(
+            "    [{i}/{n}] [{mark}] {}  {} msgs  tier={}  llm {:.1}s in {} out {}  {}{extra}",
+            s.client, s.messages, s.tier,
+            d.duration.as_secs_f64(), d.input_tokens, d.output_tokens, s.session_id);
+    };
+    let (summary, metrics) =
+        aicodemem::daemon::run_once_testrun(&paths, &settings, &mk, now_ms, Some(&on_session), session_filter)?;
+    if summary.scanned.is_empty() {
+        println!("    (none — nothing new past the quiet period)");
+    }
+
+    // Which wiki pages this pass wrote (ingest upsert/append targets, in order).
+    println!();
+    if summary.pages_written.is_empty() {
+        println!("  wiki pages written this pass: (none)");
+    } else {
+        println!("  wiki pages written this pass ({}):", summary.pages_written.len());
+        for p in &summary.pages_written {
+            println!("    {p}");
+        }
+    }
+
+    // LLM cost: how many calls, tokens in/out, and wall-clock spent in the LLM.
+    println!();
+    println!("  llm calls:  {}", metrics.calls);
+    println!("  llm tokens: input {}  ·  output {}  ·  total {}",
+        metrics.input_tokens, metrics.output_tokens,
+        metrics.input_tokens + metrics.output_tokens);
+    println!("  llm time:   {:.1}s", metrics.duration.as_secs_f64());
+
+    println!();
     println!("{}", aicodemem::daemon::progress::render_summary(
         summary.sessions, summary.ingested, summary.new, started.elapsed().as_secs_f64(), use_color));
     println!("  wiki:       {}", paths.wiki_dir().display());
@@ -156,9 +213,9 @@ fn main() -> anyhow::Result<()> {
     // Intercept `scan --testrun` BEFORE any real-home side effects: the prelude
     // below (ensure_layout + load_or_default) would otherwise create the real
     // ~/.aicodemem tree, violating testrun's "never touch real dirs" contract.
-    if let Command::Scan { testrun: Some(config_path), .. } = &cli.command {
+    if let Command::Scan { testrun: Some(config_path), session, .. } = &cli.command {
         let color = ColorPolicy::parse("auto")?;
-        return run_testrun(config_path, &color);
+        return run_testrun(config_path, &color, session.as_deref());
     }
 
     let paths = aicodemem::paths::Paths::from_home()?;
@@ -183,7 +240,7 @@ fn main() -> anyhow::Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(aicodemem::daemon::run_daemon(paths, settings, true))?;
         }
-        Command::Scan { once, reset, yes, no_backup, testrun: _ } => {
+        Command::Scan { once, reset, yes, no_backup, testrun: _, session: _ } => {
             // testrun is intercepted at the top of main(); unreachable here.
             aicodemem::logging::init(level, &color, &paths.log_file(), true)?;
             let now_ms = now_ms();

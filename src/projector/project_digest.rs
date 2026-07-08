@@ -144,6 +144,7 @@ mod tests {
                 *self.0.lock().unwrap() = r.messages[0].content.clone();
                 Ok(crate::llm::ChatResponse {
                     content: "- project memory".into(),
+                    ..Default::default()
                 })
             }
         }

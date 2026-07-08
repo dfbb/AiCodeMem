@@ -54,9 +54,18 @@ impl ColorPolicy {
 
 pub fn init(level: LogLevel, color: &ColorPolicy, log_file: &Path, to_stdout: bool) -> Result<()> {
     use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+    // Suppress the HTTP stack's per-connection DEBUG spam (hyper/reqwest/h2/
+    // rustls). It drowns real progress at debug level and carries no signal for
+    // this tool. Capped at WARN even when our own level is Debug; RUST_LOG can
+    // still override per-target if a network issue needs tracing.
     let filter = EnvFilter::builder()
         .with_default_directive(level.to_tracing().into())
-        .from_env_lossy();
+        .from_env_lossy()
+        .add_directive("hyper=warn".parse().expect("static directive"))
+        .add_directive("hyper_util=warn".parse().expect("static directive"))
+        .add_directive("reqwest=warn".parse().expect("static directive"))
+        .add_directive("h2=warn".parse().expect("static directive"))
+        .add_directive("rustls=warn".parse().expect("static directive"));
     if let Some(parent) = log_file.parent() {
         std::fs::create_dir_all(parent)?;
     }

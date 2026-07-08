@@ -38,11 +38,39 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA_SQL).context("apply schema")?;
+        Self::migrate(&conn).context("apply migrations")?;
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
             [SCHEMA_VERSION.to_string()],
         )?;
         Ok(Self { conn })
+    }
+
+    /// Additive migrations for columns that `CREATE TABLE IF NOT EXISTS` won't
+    /// add to a pre-existing table. Each guarded by a column-existence check so
+    /// it is idempotent (ADD COLUMN would otherwise error if already present).
+    fn migrate(conn: &Connection) -> Result<()> {
+        for (table, col, decl) in [
+            // Retry backoff for failed ingests (avoids re-sending every failed
+            // session to the LLM on every pass).
+            ("scan_cursors", "fail_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("scan_cursors", "next_retry_ms", "INTEGER"),
+        ] {
+            if !Self::column_exists(conn, table, col)? {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl};"))
+                    .with_context(|| format!("add column {table}.{col}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn column_exists(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let found = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|name| name == col);
+        Ok(found)
     }
 
     pub fn conn(&self) -> &Connection { &self.conn }

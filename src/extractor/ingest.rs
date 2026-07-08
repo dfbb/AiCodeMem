@@ -61,6 +61,12 @@ Rules:
 - Paths are relative to the wiki root. Never use "..", absolute paths, or
   paths outside the wiki.
 - Always append one index.md line per new page and one log.md entry per batch.
+- CRITICAL JSON rules — a malformed reply is discarded entirely:
+  - Output ONLY the array. No prose, no markdown code fences, nothing after `]`.
+  - `content` is a JSON string: escape every newline as \n and tab as \t. Do
+    NOT put a raw line break inside a string. Escape any `"` inside content as \".
+  - No trailing comma before `]` or `}`.
+  - `index.md`, `log.md`, `schema.md` are append-only — never "upsert" them.
 "###;
 
 /// Extra instructions for a Light-tier ingest (design doc line 379).
@@ -82,6 +88,7 @@ pub fn build_ingest_prompt(
     signals: &[Signal],
     index_md: &str,
     schema_md: &str,
+    max_transcript_chars: usize,
 ) -> String {
     let mut p = String::new();
     p.push_str(
@@ -110,7 +117,17 @@ pub fn build_ingest_prompt(
         ));
     }
     p.push_str("\n## Session transcript (normalized, redacted)\n");
+    // Budget the transcript section only (the prefix above is bounded). A giant
+    // session would otherwise blow past the model's context window and fail on
+    // every retry; once we cross the budget we stop and mark the elision so the
+    // LLM knows the tail was dropped rather than the session simply ending.
+    let transcript_start = p.len();
+    let mut elided = 0usize;
     for m in messages {
+        if p.len() - transcript_start >= max_transcript_chars {
+            elided += 1;
+            continue;
+        }
         p.push_str(&format!(
             "[{:?}] {}\n",
             m.role,
@@ -131,25 +148,153 @@ pub fn build_ingest_prompt(
             ));
         }
     }
+    if elided > 0 {
+        p.push_str(&format!(
+            "\n[... {elided} later messages elided: session exceeded the ingest \
+             prompt budget of {max_transcript_chars} chars ...]\n"
+        ));
+    }
     p.push_str(OUTPUT_CONTRACT);
     p
 }
 
-/// Parse the LLM reply into ops. Tolerates prose/code fences around the JSON
-/// by slicing from the first `[` to the last `]`; the array itself must
-/// deserialize strictly into `Vec<FileOp>`.
-pub fn parse_ops(llm_json: &str) -> Result<Vec<FileOp>> {
-    let start = llm_json
-        .find('[')
-        .ok_or_else(|| anyhow!("LLM reply contains no JSON array"))?;
-    let end = llm_json
-        .rfind(']')
-        .ok_or_else(|| anyhow!("LLM reply contains no closing bracket"))?;
-    if end < start {
-        return Err(anyhow!("LLM reply brackets are malformed"));
+/// Extract the top-level JSON array from an LLM reply. Starts at the first `[`
+/// and scans with bracket-depth + string-state tracking to find its MATCHING
+/// close, so trailing prose (even prose containing `[...]`, e.g. a markdown
+/// link or "see [docs]") is ignored. String-state tracking only depends on
+/// unescaped `"` and `\`, so raw newlines/tabs inside a string value — the most
+/// common LLM mistake — don't desync the scan.
+fn extract_json_array(reply: &str) -> Option<&str> {
+    let bytes = reply.as_bytes();
+    let start = reply.find('[')?;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for i in start..bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&reply[start..=i]);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
-    serde_json::from_str::<Vec<FileOp>>(&llm_json[start..=end])
-        .context("LLM ops JSON did not parse into file operations")
+    None
+}
+
+/// Best-effort repair of the two JSON mistakes weak models make when embedding
+/// multi-line markdown in `content`: (1) raw control characters inside a string
+/// value (unescaped newline/tab), and (2) a trailing comma before `]`/`}`.
+/// SAFE by construction: valid JSON has neither, so this only ever transforms
+/// otherwise-unparseable input and never corrupts a well-formed array. Does NOT
+/// touch quoting/apostrophes (that can't be repaired without risking content).
+fn repair_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            if escaped {
+                out.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                out.push(c);
+                escaped = true;
+            } else if c == '"' {
+                out.push(c);
+                in_string = false;
+            } else if c == '\n' {
+                out.push_str("\\n");
+            } else if c == '\r' {
+                out.push_str("\\r");
+            } else if c == '\t' {
+                out.push_str("\\t");
+            } else if (c as u32) < 0x20 {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            } else {
+                out.push(c);
+            }
+        } else if c == '"' {
+            in_string = true;
+            out.push(c);
+        } else if c == ',' {
+            // Drop a trailing comma: a `,` whose next non-whitespace char closes
+            // an array/object. Lookahead only skips (bounded) whitespace.
+            let mut look = chars.clone();
+            let next = loop {
+                match look.peek() {
+                    Some(w) if w.is_whitespace() => { look.next(); }
+                    other => break other.copied(),
+                }
+            };
+            if matches!(next, Some(']') | Some('}')) {
+                // skip the comma
+            } else {
+                out.push(c);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A short, REDACTED excerpt of the text around the position serde flagged, so
+/// the parse error itself shows the offending characters (an unescaped inner
+/// quote, a bad `\` escape, a bogus `op` value) instead of just a line/column
+/// the caller can't see. Empty when the position can't be resolved.
+fn error_excerpt(slice: &str, err: &serde_json::Error) -> String {
+    let line_no = err.line();
+    let Some(line) = slice.lines().nth(line_no.saturating_sub(1)) else {
+        return String::new();
+    };
+    // ~120-char window centered on the flagged (1-based) column, char-safe.
+    let chars: Vec<char> = line.chars().collect();
+    let center = err.column().saturating_sub(1).min(chars.len());
+    let start = center.saturating_sub(60);
+    let end = (center + 60).min(chars.len());
+    let window: String = chars[start..end].iter().collect();
+    format!(" (near line {} col {}: …{}…)", line_no, err.column(), redact(&window))
+}
+
+/// Parse the LLM reply into ops. Extracts the top-level array (tolerating code
+/// fences and trailing prose), tries a strict parse, and on failure retries
+/// once against a repaired copy (escaped control chars, stripped trailing
+/// commas). The array must deserialize into `Vec<FileOp>`.
+pub fn parse_ops(llm_json: &str) -> Result<Vec<FileOp>> {
+    let slice = extract_json_array(llm_json)
+        .ok_or_else(|| anyhow!("LLM reply contains no JSON array"))?;
+    match serde_json::from_str::<Vec<FileOp>>(slice) {
+        Ok(ops) => Ok(ops),
+        Err(strict_err) => match serde_json::from_str::<Vec<FileOp>>(&repair_json(slice)) {
+            Ok(ops) => Ok(ops),
+            Err(_) => {
+                // Report the strict error (more informative than the repaired
+                // one) plus a redacted excerpt so the failure is diagnosable
+                // without capturing the raw reply.
+                let excerpt = error_excerpt(slice, &strict_err);
+                Err(strict_err).context(format!(
+                    "LLM ops JSON did not parse into file operations{excerpt}"
+                ))
+            }
+        },
+    }
 }
 
 /// Provenance line written into page frontmatter `sources` and used in
@@ -230,12 +375,13 @@ pub fn ingest_session(
     tier: IngestTier,
     extract: &ExtractSettings,
     now_ms: i64,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let client = item.session.client;
     let session_id = item.session.session_id.clone();
 
     if tier == IngestTier::Skip {
-        return cursor::commit_ingest(&*db, client, &session_id, &item.advanced);
+        cursor::commit_ingest(&*db, client, &session_id, &item.advanced)?;
+        return Ok(Vec::new());
     }
 
     wiki::init_wiki(paths)?;
@@ -252,7 +398,8 @@ pub fn ingest_session(
 
     let index_md = std::fs::read_to_string(paths.wiki_dir().join("index.md"))?;
     let schema_md = std::fs::read_to_string(paths.wiki_dir().join("schema.md"))?;
-    let mut prompt = build_ingest_prompt(&item.messages, signals, &index_md, &schema_md);
+    let mut prompt = build_ingest_prompt(
+        &item.messages, signals, &index_md, &schema_md, extract.ingest_max_prompt_chars);
     prompt.push_str(match tier {
         IngestTier::Light => LIGHT_INSTRUCTIONS,
         _ => FULL_INSTRUCTIONS,
@@ -277,6 +424,11 @@ pub fn ingest_session(
 
     let source = source_line(client, &session_id, range);
     let ops = finalize_ops(paths, ops, &source)?;
+    // Capture the wiki-relative path each op touches, for diagnostics upstream.
+    let written: Vec<String> = ops.iter().map(|op| match op {
+        FileOp::Upsert { path, .. } => path.clone(),
+        FileOp::Append { path, .. } => path.clone(),
+    }).collect();
     journal::commit_file_ops(
         db,
         paths,
@@ -285,7 +437,8 @@ pub fn ingest_session(
         &ops,
         Some((client, session_id, item.advanced.clone())),
         now_ms,
-    )
+    )?;
+    Ok(written)
 }
 
 /// Adapter for M14: wraps a configured client and fills `ChatRequest.model`
@@ -354,6 +507,77 @@ mod parse_tests {
         assert!(parse_ops("I could not produce operations.").is_err());
         assert!(parse_ops("{\"op\":\"append\"}").is_err(), "bare object is not a batch");
     }
+
+    #[test]
+    fn trailing_prose_with_brackets_does_not_break_extraction() {
+        // rfind(']') would have grabbed the ']' in "[docs]"; depth-matching stops
+        // at the array's real close.
+        let reply = "[{\"op\":\"append\",\"path\":\"index.md\",\"content\":\"- [x](y.md)\"}]\nNote: see [docs] for more.";
+        let ops = parse_ops(reply).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], FileOp::Append { content, .. } if content == "- [x](y.md)"));
+    }
+
+    #[test]
+    fn repairs_raw_newlines_and_tabs_in_content() {
+        // The #1 real-world failure: multi-line markdown pasted into content
+        // without escaping the newlines. Strict parse fails; repair fixes it.
+        let reply = "[{\"op\":\"upsert\",\"path\":\"pitfalls/x.md\",\"content\":\"# Title\nline two\n\tindented\"}]";
+        let ops = parse_ops(reply).unwrap();
+        match &ops[0] {
+            FileOp::Upsert { content, .. } => {
+                assert!(content.contains("# Title"));
+                assert!(content.contains("line two"));
+                assert!(content.contains('\n'), "newline preserved as real newline in parsed value");
+            }
+            other => panic!("expected upsert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repairs_trailing_comma() {
+        let reply = "[{\"op\":\"append\",\"path\":\"log.md\",\"content\":\"x\"},]";
+        let ops = parse_ops(reply).unwrap();
+        assert_eq!(ops.len(), 1);
+    }
+
+    #[test]
+    fn repair_does_not_alter_valid_json() {
+        // A well-formed array with escaped newlines must round-trip unchanged.
+        let valid = "[{\"op\":\"append\",\"path\":\"log.md\",\"content\":\"a\\nb\"}]";
+        assert_eq!(repair_json(valid), valid);
+    }
+
+    #[test]
+    fn parse_error_includes_redacted_excerpt_around_the_bad_char() {
+        // Unescaped inner quote: strict parse fails, repair can't fix quotes, so
+        // the error must carry a positional excerpt showing the offending text.
+        let reply = r#"[{"op":"upsert","path":"p.md","content":"he said "hi" there","overlap":"low"}]"#;
+        let err = parse_ops(reply).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("near line"), "excerpt present: {msg}");
+        assert!(msg.contains("he said"), "excerpt shows offending text: {msg}");
+    }
+
+    #[test]
+    fn parse_error_excerpt_redacts_secrets() {
+        // A secret sitting near the parse failure must not leak into the error.
+        let reply = "[{\"op\":\"upsert\",\"path\":\"p.md\",\"content\":\"tok sk-abcDEF012345678901234567890123 \"x\"\"}]";
+        let err = parse_ops(reply).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("sk-abcDEF012345678901234567890123"), "secret redacted: {msg}");
+    }
+
+    #[test]
+    fn repair_leaves_commas_inside_content_intact() {
+        // A comma inside a string value is not a trailing comma; must survive.
+        let reply = "[{\"op\":\"append\",\"path\":\"log.md\",\"content\":\"a, b, c\"}]";
+        let ops = parse_ops(reply).unwrap();
+        match &ops[0] {
+            FileOp::Append { content, .. } => assert_eq!(content, "a, b, c"),
+            other => panic!("expected append, got {other:?}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -382,7 +606,7 @@ mod prompt_tests {
             project: Some("/proj".into()),
             evidence: "password=hunter2 was leaked".into(),
         }];
-        let p = build_ingest_prompt(&messages, &signals, "# idx", "# schema");
+        let p = build_ingest_prompt(&messages, &signals, "# idx", "# schema", 600_000);
         assert!(!p.contains("sk-abcDEF012345678901234567890123"));
         assert!(!p.contains("hunter2"));
         assert!(p.contains("***REDACTED***"));
@@ -396,7 +620,7 @@ mod prompt_tests {
             project: None,
             evidence: "e".into(),
         }];
-        let p = build_ingest_prompt(&[msg("hello")], &signals, "# THE-INDEX", "# THE-SCHEMA");
+        let p = build_ingest_prompt(&[msg("hello")], &signals, "# THE-INDEX", "# THE-SCHEMA", 600_000);
         assert!(p.contains("THE-INDEX"));
         assert!(p.contains("THE-SCHEMA"));
         assert!(p.contains("rejection"), "signal kind listed");
@@ -404,6 +628,22 @@ mod prompt_tests {
         assert!(p.contains("Key Exchanges"), "compiler 5-field skeleton present");
         assert!(p.contains("\"op\""), "structured output contract present");
         assert!(p.contains("target_path"), "overlap protocol in contract");
+    }
+
+    #[test]
+    fn transcript_budget_elides_overflow_with_marker() {
+        // Many messages under a tiny budget: only the first few land, the rest
+        // are elided with a marker naming the budget (so a giant session can't
+        // blow past the model's context window and fail on every retry).
+        let messages: Vec<Message> = (0..50).map(|i| msg(&format!("message number {i} with some body text"))).collect();
+        let p = build_ingest_prompt(&messages, &[], "# idx", "# schema", 200);
+        assert!(p.contains("later messages elided"), "elision marker present");
+        assert!(p.contains("[User] message number 0"), "early messages kept");
+        assert!(!p.contains("message number 49"), "tail dropped");
+        // A generous budget keeps everything, no marker.
+        let p2 = build_ingest_prompt(&messages, &[], "# idx", "# schema", 600_000);
+        assert!(!p2.contains("later messages elided"), "no elision when under budget");
+        assert!(p2.contains("message number 49"), "all messages kept under budget");
     }
 
     #[test]
@@ -435,7 +675,7 @@ mod session_tests {
     impl crate::llm::LlmClient for FakeLlm {
         fn chat(&self, _req: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
             self.called.store(true, Ordering::SeqCst);
-            Ok(crate::llm::ChatResponse { content: self.canned.clone() })
+            Ok(crate::llm::ChatResponse { content: self.canned.clone(), ..Default::default() })
         }
     }
 
@@ -584,7 +824,7 @@ mod session_tests {
         impl crate::llm::LlmClient for CaptureLlm {
             fn chat(&self, req: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
                 *self.0.lock().unwrap() = req.model.clone();
-                Ok(crate::llm::ChatResponse { content: "[]".into() })
+                Ok(crate::llm::ChatResponse { content: "[]".into(), ..Default::default() })
             }
         }
         let inner = CaptureLlm(std::sync::Mutex::new(String::new()));

@@ -523,7 +523,7 @@ mod tests {
         impl crate::llm::LlmClient for FakeLlm {
             fn chat(&self, _r: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(crate::llm::ChatResponse { content: "- shared lesson".into() })
+                Ok(crate::llm::ChatResponse { content: "- shared lesson".into(), ..Default::default() })
             }
         }
         let tmp = tempdir().unwrap();
@@ -567,7 +567,7 @@ mod tests {
         // 先用可用 LLM 建立缓存
         struct Once; impl crate::llm::LlmClient for Once {
             fn chat(&self, _r: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
-                Ok(crate::llm::ChatResponse { content: "- shared lesson".into() }) } }
+                Ok(crate::llm::ChatResponse { content: "- shared lesson".into(), ..Default::default() }) } }
         project_global_digest(&db, &paths, &home, Some(&Once), 1000).unwrap();
         // 删掉 import 文件
         std::fs::remove_file(home.join(".claude/CLAUDE.md")).unwrap();
@@ -653,11 +653,13 @@ mod tests {
                     self.dir.fetch_add(1, Ordering::SeqCst);
                     Ok(crate::llm::ChatResponse {
                         content: "DIRECTION: web\nKEYWORDS: axum, sqlite".into(),
+                        ..Default::default()
                     })
                 } else {
                     self.mem.fetch_add(1, Ordering::SeqCst);
                     Ok(crate::llm::ChatResponse {
                         content: "- project lesson".into(),
+                        ..Default::default()
                     })
                 }
             }

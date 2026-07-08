@@ -1,6 +1,6 @@
 //! OpenAI-compatible Chat Completions client. Covers OpenAI, proxies, and local
 //! ollama/vLLM/DeepSeek/Kimi via `llm.base_url`. Blocking `reqwest`.
-use crate::llm::{ChatRequest, ChatResponse, LlmClient};
+use crate::llm::{ChatRequest, ChatResponse, LlmClient, TokenUsage};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
@@ -50,20 +50,55 @@ pub fn build_openai_body(req: &ChatRequest, disable_reasoning: bool) -> Value {
     body
 }
 
+/// Extract the `usage` block (`prompt_tokens` / `completion_tokens`). Absent
+/// or malformed usage degrades to zeros — this is diagnostics, not control flow.
+pub fn parse_openai_usage(body: &Value) -> TokenUsage {
+    let usage = body.get("usage");
+    let get = |k: &str| usage.and_then(|u| u.get(k)).and_then(|v| v.as_u64()).unwrap_or(0);
+    TokenUsage { input_tokens: get("prompt_tokens"), output_tokens: get("completion_tokens") }
+}
+
 /// OpenRouter is the only endpoint that understands the `reasoning` control
 /// field; on plain OpenAI it is an unknown field some proxies reject.
 fn is_openrouter(base_url: &str) -> bool {
     base_url.contains("openrouter.ai")
 }
 
+/// Pull a human-readable message out of a provider's JSON error envelope.
+/// Handles `{"error":{"message":"..."}}` (OpenAI/OpenRouter), a bare
+/// `{"error":"..."}` string, and a top-level `{"message":"..."}`. Truncated so
+/// a huge body can't flood logs. Returns None if no message field is present.
+fn extract_provider_error(body: &Value) -> Option<String> {
+    let msg = body
+        .get("error")
+        .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+        .or_else(|| body.get("message").and_then(|m| m.as_str()))?;
+    Some(msg.chars().take(300).collect())
+}
+
 /// Extract `choices[0].message.content`. Errors if the shape is unexpected
 /// (never falls back to echoing the raw body, which could contain secrets).
 pub fn parse_openai_response(body: &Value) -> Result<ChatResponse> {
     let choice = body.get("choices").and_then(|c| c.get(0));
+    let finish_reason = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(|f| f.as_str());
     let content = choice
         .and_then(|c| c.get("message"))
         .and_then(|m| m.get("content"))
         .and_then(|c| c.as_str());
+    // Truncation: non-empty content cut off at the token cap yields a JSON array
+    // missing its close `]`, which fails downstream as the cryptic "LLM reply
+    // contains no JSON array" / "did not parse". Surface it here where the cause
+    // (output budget) is actionable rather than letting it masquerade as a
+    // malformed-JSON error.
+    if finish_reason == Some("length") {
+        return Err(anyhow!(
+            "openai response truncated at output token cap (finish_reason=length); \
+             reduce prompt size (lower extract.max_field_chars / transcript length) \
+             or raise the model's max output tokens"
+        ));
+    }
     // Reasoning models (e.g. nvidia/nemotron) can spend the whole output budget
     // on reasoning tokens and return an empty/null `content` with
     // finish_reason="length". We disable reasoning on the request side (see
@@ -83,7 +118,7 @@ pub fn parse_openai_response(body: &Value) -> Result<ChatResponse> {
             .unwrap_or("(no error field)");
         anyhow!("openai response has no usable content (finish_reason={finish}, provider_error={provider_err})")
     })?;
-    Ok(ChatResponse { content: content.to_string() })
+    Ok(ChatResponse { content: content.to_string(), usage: parse_openai_usage(body) })
 }
 
 impl LlmClient for OpenAiClient {
@@ -99,8 +134,16 @@ impl LlmClient for OpenAiClient {
             .context("openai request send failed")?;
         let status = resp.status();
         if !status.is_success() {
-            // Never log headers/key; only status + class.
-            return Err(anyhow!("openai provider error: HTTP {}", status.as_u16()));
+            // Surface the provider's own error message (e.g. "model not found",
+            // "context length exceeded") so a 400/404 is diagnosable. Parse it
+            // out of the JSON error envelope; never echo raw headers/body (which
+            // could carry the key or request content).
+            let detail = resp
+                .json::<Value>()
+                .ok()
+                .and_then(|b| extract_provider_error(&b))
+                .unwrap_or_else(|| "(no error message)".to_string());
+            return Err(anyhow!("openai provider error: HTTP {} — {}", status.as_u16(), detail));
         }
         let body: Value = resp.json().context("openai response was not JSON")?;
         parse_openai_response(&body)
@@ -160,5 +203,50 @@ mod tests {
     fn parse_errors_on_missing_choices() {
         let body = serde_json::json!({ "error": "nope" });
         assert!(parse_openai_response(&body).is_err());
+    }
+
+    #[test]
+    fn extract_provider_error_handles_envelope_shapes() {
+        let nested = serde_json::json!({ "error": { "message": "model not found", "code": 404 } });
+        assert_eq!(extract_provider_error(&nested).as_deref(), Some("model not found"));
+        let bare = serde_json::json!({ "error": "bad request" });
+        assert_eq!(extract_provider_error(&bare).as_deref(), Some("bad request"));
+        let top = serde_json::json!({ "message": "context length exceeded" });
+        assert_eq!(extract_provider_error(&top).as_deref(), Some("context length exceeded"));
+        let none = serde_json::json!({ "choices": [] });
+        assert_eq!(extract_provider_error(&none), None);
+    }
+
+    #[test]
+    fn parse_errors_on_length_truncation() {
+        // Content present but cut off at the token cap: must fail with an
+        // actionable truncation error, not be passed downstream as malformed JSON.
+        let body = serde_json::json!({
+            "choices": [ {
+                "message": { "content": "[{\"op\":\"append\",\"path\":\"log" },
+                "finish_reason": "length"
+            } ]
+        });
+        let err = parse_openai_response(&body).unwrap_err().to_string();
+        assert!(err.contains("truncated"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_usage_reads_prompt_and_completion_tokens() {
+        let body = serde_json::json!({
+            "choices": [ { "message": { "content": "x" } } ],
+            "usage": { "prompt_tokens": 1200, "completion_tokens": 340 }
+        });
+        let resp = parse_openai_response(&body).unwrap();
+        assert_eq!(resp.usage.input_tokens, 1200);
+        assert_eq!(resp.usage.output_tokens, 340);
+    }
+
+    #[test]
+    fn parse_usage_absent_degrades_to_zero() {
+        let body = serde_json::json!({ "choices": [ { "message": { "content": "x" } } ] });
+        let resp = parse_openai_response(&body).unwrap();
+        assert_eq!(resp.usage.input_tokens, 0);
+        assert_eq!(resp.usage.output_tokens, 0);
     }
 }

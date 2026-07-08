@@ -15,7 +15,44 @@ use crate::scanner::HistoryReader;
 use anyhow::Result;
 use std::time::Duration;
 
-pub struct ScanSummary { pub sessions: usize, pub ingested: usize, pub new: usize }
+/// Outcome of processing one session this pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionOutcome {
+    /// Tier decided Skip — cursor advanced, no LLM call.
+    Skipped,
+    /// LLM ingest succeeded and wrote pages.
+    Ingested,
+    /// LLM call or op parsing/validation failed — will retry next pass.
+    Failed(String),
+}
+
+/// Per-session scan detail, collected for diagnostics (`scan --testrun`).
+pub struct SessionScan {
+    pub client: String,
+    pub session_id: String,
+    pub path: String,
+    pub messages: usize,
+    pub tier: String,
+    pub outcome: SessionOutcome,
+}
+
+impl SessionScan {
+    pub fn ingested(&self) -> bool {
+        self.outcome == SessionOutcome::Ingested
+    }
+}
+
+pub struct ScanSummary {
+    pub sessions: usize,
+    pub ingested: usize,
+    pub new: usize,
+    /// One entry per session touched this pass (which client, how many messages,
+    /// decided tier, and whether it was ingested).
+    pub scanned: Vec<SessionScan>,
+    /// Wiki-relative paths written by ingest this pass (upsert + append targets),
+    /// in write order. Distinguishes freshly-generated pages from pre-existing ones.
+    pub pages_written: Vec<String>,
+}
 
 /// One full pass with injected readers + optional LLM (testable seam).
 pub fn run_once_with(
@@ -26,8 +63,12 @@ pub fn run_once_with(
     readers: Vec<Box<dyn HistoryReader>>,
     llm: Option<&dyn LlmClient>,
 ) -> Result<ScanSummary> {
-    run_once_inner(paths, settings, _mk, now_ms, readers, llm, None)
+    run_once_inner(paths, settings, _mk, now_ms, readers, llm, None, None, None)
 }
+
+/// Called after each session is processed, for live progress. Args: the
+/// session's scan detail, its 1-based index, and the total session count.
+pub type ProgressFn<'a> = dyn Fn(&SessionScan, usize, usize) + 'a;
 
 /// Core one-pass body. `projection_home` overrides where global projections are
 /// written; `None` uses the real `$HOME` (production). `scan --testrun` passes a
@@ -40,16 +81,21 @@ fn run_once_inner(
     readers: Vec<Box<dyn HistoryReader>>,
     llm: Option<&dyn LlmClient>,
     projection_home: Option<std::path::PathBuf>,
+    progress: Option<&ProgressFn>,
+    session_filter: Option<&str>,
 ) -> Result<ScanSummary> {
     let mut db = Db::open(&paths.db())?;
     // Crash recovery first.
     crate::wiki::journal::recover_pending(&mut db, paths)?;
 
-    let items = scan_jsonl_once(&db, &readers, settings.scan.quiet_period_secs, now_ms)?;
+    let items = scan_jsonl_once(&db, &readers, settings.scan.quiet_period_secs,
+        settings.scan.max_ingest_retries, now_ms, session_filter)?;
     let sessions = items.len();
     let mut ingested = 0;
+    let mut scanned: Vec<SessionScan> = Vec::with_capacity(items.len());
+    let mut pages_written: Vec<String> = Vec::new();
 
-    for item in &items {
+    for (idx, item) in items.iter().enumerate() {
         let signals = detect_signals(&item.messages, &settings.extract);
         // Persist BEFORE tiering so cross-session frequency (and this very session)
         // is visible to should_promote. INSERT OR IGNORE => retry never double-counts.
@@ -71,21 +117,48 @@ fn run_once_inner(
             }
         }
         let tier = decide_tier(&signals, has_high_freq_negative, &settings.extract);
+        let mut detail = SessionScan {
+            client: item.session.client.as_str().to_string(),
+            session_id: item.session.session_id.clone(),
+            path: item.session.path.display().to_string(),
+            messages: item.messages.len(),
+            tier: format!("{tier:?}"),
+            outcome: SessionOutcome::Skipped,
+        };
         if matches!(tier, IngestTier::Skip) {
             crate::scanner::cursor::commit_ingest(&db, item.session.client, &item.session.session_id, &item.advanced)?;
-            continue;
-        }
-        if let Some(llm) = llm {
-            if let Err(e) = crate::extractor::ingest::ingest_session(
+        } else if let Some(llm) = llm {
+            match crate::extractor::ingest::ingest_session(
                 &mut db, paths, llm, item, &signals, tier, &settings.extract, now_ms) {
-                tracing::warn!("ingest failed for {}:{} — will retry next pass: {e}",
-                    item.session.client.as_str(), item.session.session_id);
-                continue;
+                Ok(written) => {
+                    pages_written.extend(written);
+                    ingested += 1;
+                    detail.outcome = SessionOutcome::Ingested;
+                }
+                Err(e) => {
+                    let n = crate::scanner::cursor::record_failure(
+                        &db, item.session.client, &item.session.session_id,
+                        settings.scan.ingest_retry_base_secs, now_ms)?;
+                    let cap = settings.scan.max_ingest_retries;
+                    if n >= cap {
+                        tracing::warn!(
+                            "ingest failed for {}:{} ({n}/{cap}) — shelved, will not retry until cursor reset: {e:#}",
+                            item.session.client.as_str(), item.session.session_id);
+                    } else {
+                        tracing::warn!(
+                            "ingest failed for {}:{} ({n}/{cap}) — backing off before retry: {e:#}",
+                            item.session.client.as_str(), item.session.session_id);
+                    }
+                    detail.outcome = SessionOutcome::Failed(format!("{e:#}"));
+                }
             }
-            ingested += 1;
         }
-        // No LLM configured: leave the anchor unadvanced; the session is
-        // retried on a later pass once the LLM is available.
+        // (No LLM configured: leave the anchor unadvanced; the session is
+        // retried on a later pass once the LLM is available.)
+        if let Some(cb) = progress {
+            cb(&detail, idx + 1, sessions);
+        }
+        scanned.push(detail);
     }
 
     // 投影 pass：全局 digest + 项目投影 + 超期回收。stale reclaim / reconcile 每轮都做；
@@ -114,7 +187,7 @@ fn run_once_inner(
         set_meta_ms(&db, "last_sweep_ms", now_ms)?;
     }
 
-    Ok(ScanSummary { sessions, ingested, new: ingested })
+    Ok(ScanSummary { sessions, ingested, new: ingested, scanned, pages_written })
 }
 
 /// True when `interval_secs` have elapsed since the ms timestamp stored under
@@ -179,15 +252,51 @@ fn build_llm(
 /// write everything (db, wiki, logs) under `paths` (a sandbox root) and redirect
 /// global projections into `paths.root` so no real `~/.claude/CLAUDE.md`,
 /// `~/.codex/AGENTS.md`, etc. are ever touched.
-pub fn run_once_testrun(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64) -> Result<ScanSummary> {
+/// Also returns [`LlmMetrics`] (call count, tokens, wall-clock) so the CLI can
+/// report LLM cost — the metering wrapper only lives on the testrun path.
+/// `progress` fires once per session (live), receiving the session detail, its
+/// 1-based index, the total, and the LLM cost *incurred by that session* (delta
+/// against the running metered total).
+pub fn run_once_testrun(
+    paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64,
+    progress: Option<&TestrunProgressFn>,
+    session_filter: Option<&str>,
+) -> Result<(ScanSummary, crate::llm::LlmMetrics)> {
     let readers = build_home_readers(settings);
-    let llm = build_llm(settings, mk);
+    let llm = build_llm(settings, mk).map(crate::llm::MeteredLlm::new);
     // Projections land under the sandbox root (paths.root/projected/{.claude,...}).
     let projection_home = paths.root.join("projected");
-    run_once_inner(paths, settings, mk, now_ms, readers,
+
+    // Bridge the plain per-session callback to one that also reports this
+    // session's LLM delta, read from the metered client (RefCell holds the last
+    // cumulative snapshot; the difference is this session's cost).
+    let last = std::cell::RefCell::new(crate::llm::LlmMetrics::default());
+    let bridge = progress.map(|emit| {
+        |detail: &SessionScan, i: usize, n: usize| {
+            let now = llm.as_ref().map(|l| l.snapshot()).unwrap_or_default();
+            let mut prev = last.borrow_mut();
+            let delta = crate::llm::LlmMetrics {
+                calls: now.calls - prev.calls,
+                input_tokens: now.input_tokens - prev.input_tokens,
+                output_tokens: now.output_tokens - prev.output_tokens,
+                duration: now.duration.saturating_sub(prev.duration),
+            };
+            *prev = now;
+            emit(detail, i, n, &delta);
+        }
+    });
+    let bridge_ref = bridge.as_ref().map(|b| b as &ProgressFn);
+
+    let summary = run_once_inner(paths, settings, mk, now_ms, readers,
         llm.as_ref().map(|l| l as &dyn LlmClient),
-        Some(projection_home))
+        Some(projection_home), bridge_ref, session_filter)?;
+    let metrics = llm.map(|l| l.snapshot()).unwrap_or_default();
+    Ok((summary, metrics))
 }
+
+/// Testrun-only progress callback: session detail, 1-based index, total, and
+/// the LLM cost attributable to this session.
+pub type TestrunProgressFn<'a> = dyn Fn(&SessionScan, usize, usize, &crate::llm::LlmMetrics) + 'a;
 
 /// The resident loop: spawn the web server, then scan on an interval, with an
 /// interval-gated lint pass. `foreground` only affects how logging was
@@ -343,7 +452,8 @@ mod tests {
     impl LlmClient for FakeLlm {
         fn chat(&self, _r: &ChatRequest) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
-                content: "[{\"op\":\"append\",\"path\":\"log.md\",\"content\":\"## ingested\"}]".into()
+                content: "[{\"op\":\"append\",\"path\":\"log.md\",\"content\":\"## ingested\"}]".into(),
+                ..Default::default()
             })
         }
     }

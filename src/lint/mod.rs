@@ -62,7 +62,7 @@ mod tests {
     struct FakeLlm(String);
     impl LlmClient for FakeLlm {
         fn chat(&self, _req: &ChatRequest) -> anyhow::Result<ChatResponse> {
-            Ok(ChatResponse { content: self.0.clone() })
+            Ok(ChatResponse { content: self.0.clone(), ..Default::default() })
         }
     }
 

@@ -10,6 +10,8 @@
 # 用法：
 #   OPENROUTER_API_KEY=sk-or-... ./scripts/realtest.sh
 #   OPENROUTER_API_KEY=sk-or-... ./scripts/realtest.sh --clean   # 先清空沙盒再跑
+#   # 只复现日志里报错的某个会话（--session 取日志中的 client:session_id 或裸 id）：
+#   OPENROUTER_API_KEY=sk-or-... ./scripts/realtest.sh --clean --session claude_code:fd25abd8-1078-486c-b332-88590ad2c24c
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,12 +31,28 @@ if [[ ! -f "$CONFIG" ]]; then
     exit 1
 fi
 
-# ── 可选：清空沙盒 ──────────────────────────────────────────────────────────
-for arg in "$@"; do
-    if [[ "$arg" == "--clean" ]]; then
-        echo "==> 清空沙盒 $SANDBOX"
-        rm -rf "$SANDBOX"
-    fi
+# ── 参数解析：--clean 清空沙盒；--session <filter> 只复现指定会话 ──────────────
+SESSION_ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --clean)
+            echo "==> 清空沙盒 $SANDBOX"
+            rm -rf "$SANDBOX"
+            shift
+            ;;
+        --session)
+            if [[ -z "${2:-}" ]]; then
+                echo "ERROR: --session 需要一个过滤值（日志里的 client:session_id 或裸 id）" >&2
+                exit 1
+            fi
+            SESSION_ARGS=(--session "$2")
+            shift 2
+            ;;
+        *)
+            echo "ERROR: 未知参数 '$1'（支持 --clean / --session <filter>）" >&2
+            exit 1
+            ;;
+    esac
 done
 
 # ── 编译 ────────────────────────────────────────────────────────────────────
@@ -45,11 +63,12 @@ BIN="$REPO_ROOT/target/debug/aicodemem"
 # ── 运行试扫描 ──────────────────────────────────────────────────────────────
 echo "==> 真机试运行（输出仅写入 ${SANDBOX}）"
 echo ""
-"$BIN" scan --testrun "$CONFIG"
+# bash 3.2（macOS 默认）在 `set -u` 下展开空数组会报 unbound；用 ${arr[@]+"${arr[@]}"} 规避。
+"$BIN" scan --testrun "$CONFIG" ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"}
 
 # ── 结果概览 ────────────────────────────────────────────────────────────────
 echo ""
-echo "==> 生成的 wiki 页面："
+echo "==> 沙盒 wiki 现有全部页面（累计，非本次新增；本次新增见上方 scan 输出）："
 WIKI="$SANDBOX/wiki"
 if [[ -d "$WIKI" ]]; then
     find "$WIKI" -name '*.md' ! -path '*/.archive/*' | sed "s|^|    |"

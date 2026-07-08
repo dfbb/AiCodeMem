@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS scan_cursors (
   state            TEXT NOT NULL DEFAULT 'in_progress',  -- in_progress | complete
   last_scanned_at  INTEGER,                 -- ms
   ingested         INTEGER NOT NULL DEFAULT 0,           -- 0|1
+  fail_count       INTEGER NOT NULL DEFAULT 0,           -- consecutive ingest failures (retry backoff)
+  next_retry_ms    INTEGER,                 -- earliest ms to retry a failed session (NULL = anytime)
   PRIMARY KEY (client_id, session_id)
 );
 

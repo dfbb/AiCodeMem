@@ -23,15 +23,72 @@ pub struct ChatRequest {
     pub model: String,
 }
 
-#[derive(Debug, Clone)]
+/// Token counts reported by the provider (`usage` block). Zero when the
+/// provider omits it or the response was synthesized in a test. Used only for
+/// diagnostics (e.g. `scan --testrun`), never for control flow.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ChatResponse {
     pub content: String,
+    pub usage: TokenUsage,
 }
 
 /// Blocking, provider-agnostic chat API. `Send + Sync` so the daemon can stash
 /// a `Box<dyn LlmClient>` and call it across scheduling ticks.
 pub trait LlmClient: Send + Sync {
     fn chat(&self, req: &ChatRequest) -> Result<ChatResponse>;
+}
+
+/// Accumulated LLM cost/latency across one scan pass. Populated by
+/// [`MeteredLlm`] and surfaced by `scan --testrun` so a real run reports how
+/// many calls it made, tokens consumed, and wall-clock spent in the LLM.
+#[derive(Debug, Clone, Default)]
+pub struct LlmMetrics {
+    pub calls: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub duration: std::time::Duration,
+}
+
+/// Decorator that times every `chat()` and accumulates token usage into a
+/// shared [`LlmMetrics`]. Wrap the configured client to observe cost without
+/// threading metrics through every call site. `duration`/`calls` count all
+/// attempts; tokens only accrue from successful responses that carried `usage`.
+pub struct MeteredLlm<C: LlmClient> {
+    inner: C,
+    metrics: std::sync::Arc<std::sync::Mutex<LlmMetrics>>,
+}
+
+impl<C: LlmClient> MeteredLlm<C> {
+    pub fn new(inner: C) -> Self {
+        Self { inner, metrics: std::sync::Arc::new(std::sync::Mutex::new(LlmMetrics::default())) }
+    }
+
+    /// A copy of the metrics accumulated so far.
+    pub fn snapshot(&self) -> LlmMetrics {
+        self.metrics.lock().expect("metrics mutex poisoned").clone()
+    }
+}
+
+impl<C: LlmClient> LlmClient for MeteredLlm<C> {
+    fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+        let start = std::time::Instant::now();
+        let resp = self.inner.chat(req);
+        let elapsed = start.elapsed();
+        let mut m = self.metrics.lock().expect("metrics mutex poisoned");
+        m.calls += 1;
+        m.duration += elapsed;
+        if let Ok(r) = &resp {
+            m.input_tokens += r.usage.input_tokens;
+            m.output_tokens += r.usage.output_tokens;
+        }
+        resp
+    }
 }
 
 /// Forwarding impl so `Box<dyn LlmClient>` itself satisfies `LlmClient` — the
@@ -102,6 +159,44 @@ mod tests {
             model: "claude-sonnet-4".into(),
         };
         assert!(build_client(&cfg, &mk).is_ok());
+    }
+
+    #[test]
+    fn metered_llm_accumulates_calls_and_tokens() {
+        struct Fake;
+        impl LlmClient for Fake {
+            fn chat(&self, _req: &ChatRequest) -> Result<ChatResponse> {
+                Ok(ChatResponse {
+                    content: "ok".into(),
+                    usage: TokenUsage { input_tokens: 100, output_tokens: 20 },
+                })
+            }
+        }
+        let m = MeteredLlm::new(Fake);
+        let req = ChatRequest { model: "x".into(), messages: vec![] };
+        m.chat(&req).unwrap();
+        m.chat(&req).unwrap();
+        let snap = m.snapshot();
+        assert_eq!(snap.calls, 2);
+        assert_eq!(snap.input_tokens, 200);
+        assert_eq!(snap.output_tokens, 40);
+    }
+
+    #[test]
+    fn metered_llm_counts_failed_calls_but_not_their_tokens() {
+        struct FailLlm;
+        impl LlmClient for FailLlm {
+            fn chat(&self, _req: &ChatRequest) -> Result<ChatResponse> {
+                Err(anyhow!("boom"))
+            }
+        }
+        let m = MeteredLlm::new(FailLlm);
+        let req = ChatRequest { model: "x".into(), messages: vec![] };
+        assert!(m.chat(&req).is_err());
+        let snap = m.snapshot();
+        assert_eq!(snap.calls, 1);
+        assert_eq!(snap.input_tokens, 0);
+        assert_eq!(snap.output_tokens, 0);
     }
 
     #[test]

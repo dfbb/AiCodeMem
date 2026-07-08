@@ -12,6 +12,7 @@ use crate::wiki::{append_idempotent, validate_wiki_path, FileOp};
 use anyhow::{Context, Result};
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 
 fn hex_prefix(bytes: &[u8], chars: usize) -> String {
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -43,10 +44,14 @@ pub fn op_id_for_lint(now_ms: i64, ops_json: &str) -> String {
 /// idempotent appends use a per-op marker `{op_id}#{index}` so two appends
 /// to the same file within one batch both land, while replay of the same
 /// batch is a no-op.
-pub fn apply_ops(paths: &Paths, op_id: &str, ops: &[FileOp]) -> Result<()> {
-    let wiki = paths.wiki_dir();
-    // Validate everything before writing anything.
-    let mut resolved: Vec<(usize, &FileOp, std::path::PathBuf)> = Vec::with_capacity(ops.len());
+/// Pure pre-flight validation of an op batch against the wiki rules — NO
+/// filesystem writes. Returns each op's resolved absolute path (in order).
+/// Callers MUST run this before journaling a batch as `pending`, so a batch
+/// that is illegal from the start (bad path, reserved-page upsert) is rejected
+/// outright instead of leaving a zombie `pending` row that `recover_pending`
+/// re-fails on every subsequent startup.
+pub fn validate_ops<'a>(wiki: &Path, ops: &'a [FileOp]) -> Result<Vec<(usize, &'a FileOp, PathBuf)>> {
+    let mut resolved: Vec<(usize, &FileOp, PathBuf)> = Vec::with_capacity(ops.len());
     for (idx, op) in ops.iter().enumerate() {
         let rel = match op {
             FileOp::Upsert { path, .. } => path.as_str(),
@@ -60,10 +65,17 @@ pub fn apply_ops(paths: &Paths, op_id: &str, ops: &[FileOp]) -> Result<()> {
         {
             anyhow::bail!("op[{idx}] may not overwrite reserved page {rel}; use append");
         }
-        let abs = validate_wiki_path(&wiki, rel)
+        let abs = validate_wiki_path(wiki, rel)
             .with_context(|| format!("validate path for op[{idx}]: {rel}"))?;
         resolved.push((idx, op, abs));
     }
+    Ok(resolved)
+}
+
+pub fn apply_ops(paths: &Paths, op_id: &str, ops: &[FileOp]) -> Result<()> {
+    let wiki = paths.wiki_dir();
+    // Validate everything before writing anything.
+    let resolved = validate_ops(&wiki, ops)?;
 
     // Apply in order.
     for (idx, op, abs) in resolved {
@@ -112,6 +124,13 @@ pub fn commit_file_ops(
         .context("check journal state")?;
 
     if existing.as_deref() != Some("committed") {
+        // Pre-flight: reject an illegal batch BEFORE it ever hits the journal.
+        // Journaling first (as this used to) left a `pending` row that could
+        // never apply, so every subsequent `recover_pending` re-failed it and
+        // logged an ERROR. Validation is pure (no writes), so bailing here is
+        // safe and leaves the journal untouched.
+        validate_ops(&paths.wiki_dir(), ops)?;
+
         // Step 2 of the protocol: journal BEFORE any file op.
         let ops_json = serde_json::to_string(ops).context("serialize ops for journal")?;
         db.conn()
@@ -415,6 +434,40 @@ mod tests {
         let index = std::fs::read_to_string(paths.wiki_dir().join("index.md")).unwrap();
         assert_eq!(index.matches("- [p](pitfalls/p.md)").count(), 1);
         assert_eq!(journal_state(&db, "op-3").as_deref(), Some("committed"));
+    }
+
+    #[test]
+    fn illegal_batch_is_rejected_before_journaling_no_zombie_pending() {
+        // Regression: an op batch that is illegal from the start (upsert to a
+        // reserved page) must NOT leave a `pending` journal row. Otherwise
+        // recover_pending re-fails it on every startup and logs an ERROR.
+        let (_tmp, paths, mut db) = setup();
+        let ops = vec![
+            FileOp::Upsert {
+                path: "pitfalls/ok.md".into(),
+                tier: "episodic".into(),
+                content: "body".into(),
+                overlap: "low".into(),
+                target_path: None,
+            },
+            FileOp::Upsert {
+                path: "index.md".into(), // illegal: reserved page
+                tier: "episodic".into(),
+                content: "wiped".into(),
+                overlap: "low".into(),
+                target_path: None,
+            },
+        ];
+        let op_id = "ing-illegal";
+        let err = commit_file_ops(&mut db, &paths, op_id, "ingest", &ops, None, 1_000);
+        assert!(err.is_err(), "illegal batch must be rejected");
+        assert_eq!(journal_state(&db, op_id), None, "no journal row must be created");
+        assert!(!paths.wiki_dir().join("pitfalls/ok.md").exists(),
+            "no file from the batch may have landed");
+
+        // And a fresh recover_pending must find nothing to replay (no zombie).
+        recover_pending(&mut db, &paths).unwrap();
+        assert_eq!(journal_state(&db, op_id), None);
     }
 
     #[test]

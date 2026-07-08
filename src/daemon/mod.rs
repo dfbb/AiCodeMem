@@ -1,4 +1,5 @@
 //! Daemon scheduler + one-pass orchestration.
+pub mod gate;
 pub mod progress;
 pub mod reset;
 

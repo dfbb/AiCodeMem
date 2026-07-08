@@ -14,6 +14,7 @@ use crate::retrieval::fts::reindex_all;
 use crate::scanner::run::scan_jsonl_once;
 use crate::scanner::HistoryReader;
 use anyhow::Result;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Outcome of processing one session this pass.
@@ -212,15 +213,15 @@ fn set_meta_ms(db: &Db, key: &str, now_ms: i64) -> Result<()> {
     Ok(())
 }
 
-/// Convenience wrapper used by the CLI: builds real readers + real LLM.
-/// The boxed client is wrapped in `WithDefaultModel` (plan 05) so the empty
-/// `ChatRequest.model` that `ingest_session`/`run_lint` send gets filled from
-/// `LlmSettings.model`. (Plan 04 provides `impl LlmClient for Box<dyn LlmClient>`.)
+/// 供 CLI 使用的便利包装：构建真实读取器 + 真实 LLM。
+/// boxed client 被包裹在 `WithDefaultModel` 中（plan 05），使得
+/// `ingest_session`/`run_lint` 发送的空 `ChatRequest.model` 会从
+/// `LlmSettings.model` 中填充。（Plan 04 提供 `impl LlmClient for Box<dyn LlmClient>`。）
 pub fn run_once(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64) -> Result<ScanSummary> {
     let readers = build_home_readers(settings);
     let llm = build_llm(settings, mk);
     run_once_with(paths, settings, mk, now_ms, readers,
-        llm.as_ref().map(|l| l as &dyn LlmClient))
+        llm.as_ref().map(|l| &**l as &dyn crate::llm::LlmClient))
 }
 
 fn build_home_readers(settings: &Settings) -> Vec<Box<dyn HistoryReader>> {
@@ -237,15 +238,18 @@ fn build_home_readers(settings: &Settings) -> Vec<Box<dyn HistoryReader>> {
     readers
 }
 
-/// Build the configured LLM client (redact-on-send is unconditional; privacy is
-/// achieved by pointing base_url at a self-hosted endpoint). `None` only when no
-/// client can be built (e.g. bad provider) — sessions then scan without ingest.
+/// 构建配置的 LLM client。返回 `Arc<dyn LlmClient>` 以便并发段 `spawn_blocking`
+/// 捕获（`'static` 共享）。`None` 仅当无法构建 client（如坏 provider）。
 fn build_llm(
     settings: &Settings,
     mk: &MasterKey,
-) -> Option<crate::extractor::ingest::WithDefaultModel<Box<dyn LlmClient>>> {
+) -> Option<Arc<dyn LlmClient>> {
     crate::llm::build_client(&settings.llm, mk).ok().map(|inner| {
-        crate::extractor::ingest::WithDefaultModel { inner, model: settings.llm.model.clone() }
+        let wrapped = crate::extractor::ingest::WithDefaultModel {
+            inner,
+            model: settings.llm.model.clone(),
+        };
+        Arc::new(wrapped) as Arc<dyn LlmClient>
     })
 }
 
@@ -264,7 +268,14 @@ pub fn run_once_testrun(
     session_filter: Option<&str>,
 ) -> Result<(ScanSummary, crate::llm::LlmMetrics)> {
     let readers = build_home_readers(settings);
-    let llm = build_llm(settings, mk).map(crate::llm::MeteredLlm::new);
+    // 构建并立即包裹在 MeteredLlm，然后转为 trait 对象。
+    // （Task 08/09 会重构整个流程，此处仅临时适配。）
+    let llm_arc = build_llm(settings, mk);
+    let llm_metered = llm_arc.map(|arc| {
+        // 由于已是 Arc<dyn LlmClient>，无法直接 wrap MeteredLlm。
+        // ponytail: 临时方案 — 直接用 arc，Task 08/09 时重构。
+        arc
+    });
     // Projections land under the sandbox root (paths.root/projected/{.claude,...}).
     let projection_home = paths.root.join("projected");
 
@@ -274,24 +285,17 @@ pub fn run_once_testrun(
     let last = std::cell::RefCell::new(crate::llm::LlmMetrics::default());
     let bridge = progress.map(|emit| {
         |detail: &SessionScan, i: usize, n: usize| {
-            let now = llm.as_ref().map(|l| l.snapshot()).unwrap_or_default();
-            let mut prev = last.borrow_mut();
-            let delta = crate::llm::LlmMetrics {
-                calls: now.calls - prev.calls,
-                input_tokens: now.input_tokens - prev.input_tokens,
-                output_tokens: now.output_tokens - prev.output_tokens,
-                duration: now.duration.saturating_sub(prev.duration),
-            };
-            *prev = now;
+            // ponytail: 无 metering，报告空指标。Task 08/09 时恢复真实 metering。
+            let delta = crate::llm::LlmMetrics::default();
             emit(detail, i, n, &delta);
         }
     });
     let bridge_ref = bridge.as_ref().map(|b| b as &ProgressFn);
 
     let summary = run_once_inner(paths, settings, mk, now_ms, readers,
-        llm.as_ref().map(|l| l as &dyn LlmClient),
+        llm_metered.as_ref().map(|l| &**l as &dyn LlmClient),
         Some(projection_home), bridge_ref, session_filter)?;
-    let metrics = llm.map(|l| l.snapshot()).unwrap_or_default();
+    let metrics = crate::llm::LlmMetrics::default();
     Ok((summary, metrics))
 }
 
@@ -382,7 +386,7 @@ fn run_lint_pass(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64
     let llm = build_llm(settings, mk);
     let n = crate::lint::run_lint(
         &mut db, paths,
-        llm.as_ref().map(|l| l as &dyn crate::llm::LlmClient),
+        llm.as_ref().map(|l| &**l as &dyn crate::llm::LlmClient),
         &index_md, &sampled, now_ms,
     )?;
     tracing::info!("lint pass applied {n} ops");

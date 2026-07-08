@@ -152,7 +152,7 @@ pub fn run_once_with(
     readers: Vec<Box<dyn HistoryReader>>,
     llm: Option<Arc<dyn LlmClient>>,
 ) -> Result<ScanSummary> {
-    run_once_inner(paths, settings, _mk, now_ms, readers, llm, None, None, None)
+    run_once_inner(paths, settings, _mk, now_ms, readers, llm, None, None, None, None)
 }
 
 /// Called after each session is processed, for live progress. Args: the
@@ -172,6 +172,7 @@ fn run_once_inner(
     projection_home: Option<std::path::PathBuf>,
     progress: Option<&ProgressFn>,
     session_filter: Option<&str>,
+    session_metrics: Option<&mut Vec<Option<crate::llm::LlmMetrics>>>,
 ) -> Result<ScanSummary> {
     let mut db = Db::open(&paths.db())?;
     // Crash recovery first.
@@ -296,7 +297,14 @@ fn run_once_inner(
         }
         per_session_metrics.push((*slot_i, outcome.metrics));
     }
-    let _ = &per_session_metrics;
+    // 按 slot 顺序构建 per-session metrics 向量，写入调用方 sink。
+    let mut by_slot: Vec<Option<crate::llm::LlmMetrics>> = (0..slots.len()).map(|_| None).collect();
+    for (slot_i, m) in per_session_metrics.into_iter() {
+        by_slot[slot_i] = Some(m);
+    }
+    if let Some(sink) = session_metrics {
+        *sink = by_slot;
+    }
 
     // === 进度回调（按 session 顺序）===
     let mut scanned: Vec<SessionScan> = Vec::with_capacity(slots.len());
@@ -419,8 +427,7 @@ pub fn run_once_testrun(
     session_filter: Option<&str>,
 ) -> Result<(ScanSummary, crate::llm::LlmMetrics)> {
     let readers = build_home_readers(settings);
-    // 构建 concrete metered client 并 coerce 为 Arc<dyn LlmClient>。
-    // （本任务只需编过；per-session delta 精度由 Task 09 修正。）
+    // concrete 句柄用于最终 snapshot；clone coerce 成 trait object 传入编排。
     let metered = crate::llm::build_client(&settings.llm, mk).ok().map(|inner| {
         std::sync::Arc::new(crate::llm::MeteredLlm::new(crate::extractor::ingest::WithDefaultModel {
             inner, model: settings.llm.model.clone(),
@@ -428,14 +435,19 @@ pub fn run_once_testrun(
     });
     let client: Option<Arc<dyn crate::llm::LlmClient>> =
         metered.clone().map(|m| m as Arc<dyn crate::llm::LlmClient>);
-    // Projections land under the sandbox root (paths.root/projected/{.claude,...}).
     let projection_home = paths.root.join("projected");
 
-    // 临时：progress 传 None，末尾用 metered.snapshot() 出 total；
-    // per-session delta 由 Task 09 接入。
-    let _ = progress;
+    // 收集 per-session 精确 metrics，跑完后按顺序触发 testrun 回调。
+    let mut sink: Vec<Option<crate::llm::LlmMetrics>> = Vec::new();
     let summary = run_once_inner(paths, settings, mk, now_ms, readers,
-        client, Some(projection_home), None, session_filter)?;
+        client, Some(projection_home), None, session_filter, Some(&mut sink))?;
+
+    if let Some(emit) = progress {
+        for (i, scan) in summary.scanned.iter().enumerate() {
+            let m = sink.get(i).and_then(|o| o.clone()).unwrap_or_default();
+            emit(scan, i + 1, summary.scanned.len(), &m);
+        }
+    }
     let metrics = metered.map(|m| m.snapshot()).unwrap_or_default();
     Ok((summary, metrics))
 }
@@ -855,5 +867,31 @@ mod tests {
             &crate::db::Db::open(&paths.db()).unwrap(),
             crate::scanner::ClientId::ClaudeCode, "s").unwrap();
         assert!(retry.fail_count >= 1, "panic 也走 record_failure（不绕过 backoff）");
+    }
+
+    #[test]
+    fn testrun_per_session_metrics_aggregate_attempts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        let mk = MasterKey::load_or_create(&paths.master_key()).unwrap();
+        let croot = tmp.path().join("claude/projects/-p");
+        std::fs::create_dir_all(&croot).unwrap();
+        let mut f = std::fs::File::create(croot.join("s.jsonl")).unwrap();
+        for _ in 0..4 {
+            writeln!(f, r#"{{"type":"assistant","sessionId":"s","timestamp":"2020-01-01T00:00:00Z","cwd":"/p","message":{{"role":"assistant","content":[{{"type":"tool_use","name":"bash","input":{{"cmd":"ls"}}}}]}}}}"#).unwrap();
+        }
+        let settings = Settings::default();
+        let llm: std::sync::Arc<dyn LlmClient> =
+            std::sync::Arc::new(ThrottleThenOk { throttle_times: std::sync::Mutex::new(1) });
+        let mut sink: Vec<Option<crate::llm::LlmMetrics>> = Vec::new();
+        let readers: Vec<Box<dyn crate::scanner::HistoryReader>> =
+            vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))];
+        run_once_inner(&paths, &settings, &mk, 9_000_000_000_000, readers,
+            Some(llm), None, None, None, Some(&mut sink)).unwrap();
+        // 该 session：1 次限流 + 1 次成功 = 2 calls。
+        let m = sink.iter().flatten().find(|m| m.calls > 0).expect("has metrics");
+        assert_eq!(m.calls, 2, "限流 1 次 + 成功 1 次 = 2 次 attempt");
     }
 }

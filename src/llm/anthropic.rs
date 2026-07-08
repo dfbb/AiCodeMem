@@ -1,7 +1,7 @@
 //! Anthropic native Messages API client. Blocking `reqwest`. Plain text only
 //! (no tools / structured output for M4).
-use crate::llm::{ChatRequest, ChatResponse, LlmClient, TokenUsage};
-use anyhow::{anyhow, Context, Result};
+use crate::llm::{ChatRequest, ChatResponse, LlmClient, TokenUsage, LlmError};
+use anyhow::Result;
 use serde_json::{json, Value};
 
 /// Pinned Anthropic API version header.
@@ -65,7 +65,7 @@ pub fn parse_anthropic_response(body: &Value) -> Result<ChatResponse> {
     let blocks = body
         .get("content")
         .and_then(|c| c.as_array())
-        .ok_or_else(|| anyhow!("anthropic response missing content array"))?;
+        .ok_or_else(|| anyhow::Error::from(LlmError::content("anthropic response missing content array")))?;
     let text = blocks
         .iter()
         .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
@@ -73,7 +73,7 @@ pub fn parse_anthropic_response(body: &Value) -> Result<ChatResponse> {
         .collect::<Vec<_>>()
         .join("\n");
     if text.is_empty() {
-        return Err(anyhow!("anthropic response had no text blocks"));
+        return Err(LlmError::content("anthropic response had no text blocks").into());
     }
     Ok(ChatResponse { content: text, usage: parse_anthropic_usage(body) })
 }
@@ -97,12 +97,15 @@ impl LlmClient for AnthropicClient {
             .header("content-type", "application/json")
             .json(&build_anthropic_body(req))
             .send()
-            .context("anthropic request send failed")?;
+            .map_err(|e| LlmError::throttled(format!("anthropic request send failed: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(anyhow!("anthropic provider error: HTTP {}", status.as_u16()));
+            return Err(crate::llm::openai::status_to_llm_error(
+                status.as_u16(), format!("anthropic HTTP {}", status.as_u16())).into());
         }
-        let body: Value = resp.json().context("anthropic response was not JSON")?;
+        let body: Value = resp
+            .json()
+            .map_err(|e| LlmError::content(format!("anthropic response was not JSON: {e}")))?;
         parse_anthropic_response(&body)
     }
 }
@@ -110,7 +113,7 @@ impl LlmClient for AnthropicClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{ChatMessage, ChatRequest};
+    use crate::llm::{ChatMessage, ChatRequest, LlmErrorKind, llm_error_kind};
 
     #[test]
     fn system_message_hoisted_to_top_level() {
@@ -129,6 +132,13 @@ mod tests {
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn anthropic_no_content_array_is_content() {
+        let body = serde_json::json!({ "content": [] });
+        let err = parse_anthropic_response(&body).unwrap_err();
+        assert_eq!(llm_error_kind(&err), LlmErrorKind::Content);
     }
 
     #[test]

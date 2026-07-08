@@ -1,7 +1,7 @@
 //! OpenAI-compatible Chat Completions client. Covers OpenAI, proxies, and local
 //! ollama/vLLM/DeepSeek/Kimi via `llm.base_url`. Blocking `reqwest`.
-use crate::llm::{ChatRequest, ChatResponse, LlmClient, TokenUsage};
-use anyhow::{anyhow, Context, Result};
+use crate::llm::{ChatRequest, ChatResponse, LlmClient, TokenUsage, LlmError};
+use anyhow::Result;
 use serde_json::{json, Value};
 
 pub struct OpenAiClient {
@@ -64,6 +64,17 @@ fn is_openrouter(base_url: &str) -> bool {
     base_url.contains("openrouter.ai")
 }
 
+/// HTTP status → LlmError。白名单 Throttled：429 与瞬态 5xx（500/502/503/504）；
+/// 其余（其他 4xx 及非白名单状态）归 Content。detail 是从错误 envelope 提取的
+/// 诊断串（已截断，不含 key/headers）。
+pub fn status_to_llm_error(status: u16, detail: String) -> LlmError {
+    let msg = format!("HTTP {status} — {detail}");
+    match status {
+        429 | 500 | 502 | 503 | 504 => LlmError::throttled(msg),
+        _ => LlmError::content(msg),
+    }
+}
+
 /// Pull a human-readable message out of a provider's JSON error envelope.
 /// Handles `{"error":{"message":"..."}}` (OpenAI/OpenRouter), a bare
 /// `{"error":"..."}` string, and a top-level `{"message":"..."}`. Truncated so
@@ -93,11 +104,10 @@ pub fn parse_openai_response(body: &Value) -> Result<ChatResponse> {
     // (output budget) is actionable rather than letting it masquerade as a
     // malformed-JSON error.
     if finish_reason == Some("length") {
-        return Err(anyhow!(
+        return Err(LlmError::content(
             "openai response truncated at output token cap (finish_reason=length); \
-             reduce prompt size (lower extract.max_field_chars / transcript length) \
-             or raise the model's max output tokens"
-        ));
+             reduce prompt size or raise the model's max output tokens",
+        ).into());
     }
     // Reasoning models (e.g. nvidia/nemotron) can spend the whole output budget
     // on reasoning tokens and return an empty/null `content` with
@@ -116,7 +126,9 @@ pub fn parse_openai_response(body: &Value) -> Result<ChatResponse> {
             .and_then(|e| e.get("message"))
             .and_then(|m| m.as_str())
             .unwrap_or("(no error field)");
-        anyhow!("openai response has no usable content (finish_reason={finish}, provider_error={provider_err})")
+        anyhow::Error::new(LlmError::content(format!(
+            "openai response has no usable content (finish_reason={finish}, provider_error={provider_err})"
+        )))
     })?;
     Ok(ChatResponse { content: content.to_string(), usage: parse_openai_usage(body) })
 }
@@ -131,21 +143,19 @@ impl LlmClient for OpenAiClient {
             .header("content-type", "application/json")
             .json(&build_openai_body(req, is_openrouter(&self.base_url)))
             .send()
-            .context("openai request send failed")?;
+            .map_err(|e| LlmError::throttled(format!("openai request send failed: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
-            // Surface the provider's own error message (e.g. "model not found",
-            // "context length exceeded") so a 400/404 is diagnosable. Parse it
-            // out of the JSON error envelope; never echo raw headers/body (which
-            // could carry the key or request content).
             let detail = resp
                 .json::<Value>()
                 .ok()
                 .and_then(|b| extract_provider_error(&b))
                 .unwrap_or_else(|| "(no error message)".to_string());
-            return Err(anyhow!("openai provider error: HTTP {} — {}", status.as_u16(), detail));
+            return Err(status_to_llm_error(status.as_u16(), detail).into());
         }
-        let body: Value = resp.json().context("openai response was not JSON")?;
+        let body: Value = resp
+            .json()
+            .map_err(|e| LlmError::content(format!("openai response was not JSON: {e}")))?;
         parse_openai_response(&body)
     }
 }
@@ -153,7 +163,7 @@ impl LlmClient for OpenAiClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{ChatMessage, ChatRequest};
+    use crate::llm::{ChatMessage, ChatRequest, LlmErrorKind, llm_error_kind};
 
     fn sample_req() -> ChatRequest {
         ChatRequest {
@@ -163,6 +173,38 @@ mod tests {
                 ChatMessage { role: "user".into(), content: "hi".into() },
             ],
         }
+    }
+
+    #[test]
+    fn status_429_and_5xx_are_throttled() {
+        for s in [429u16, 500, 502, 503, 504] {
+            let e: anyhow::Error = status_to_llm_error(s, "x".into()).into();
+            assert_eq!(llm_error_kind(&e), LlmErrorKind::Throttled, "status {s}");
+        }
+    }
+
+    #[test]
+    fn other_4xx_are_content() {
+        for s in [400u16, 401, 403, 404, 422] {
+            let e: anyhow::Error = status_to_llm_error(s, "x".into()).into();
+            assert_eq!(llm_error_kind(&e), LlmErrorKind::Content, "status {s}");
+        }
+    }
+
+    #[test]
+    fn parse_length_truncation_is_content() {
+        let body = serde_json::json!({
+            "choices": [ { "message": { "content": "[" }, "finish_reason": "length" } ]
+        });
+        let err = parse_openai_response(&body).unwrap_err();
+        assert_eq!(llm_error_kind(&err), LlmErrorKind::Content);
+    }
+
+    #[test]
+    fn parse_missing_choices_is_content() {
+        let body = serde_json::json!({ "error": "nope" });
+        let err = parse_openai_response(&body).unwrap_err();
+        assert_eq!(llm_error_kind(&err), LlmErrorKind::Content);
     }
 
     #[test]

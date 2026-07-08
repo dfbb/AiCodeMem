@@ -323,20 +323,18 @@ fn run_once_inner(
         if let Some(home) = home {
             let gate_open = interval_elapsed(&db, "last_projection_ms",
                 settings.projector.projection_interval_secs, now_ms)?;
-            // 投影 pass 仍同步调用 LLM（Task 11 才 fan-out 并发化）。此处用
-            // catch_unwind 兜住其 chat panic，使一次投影 panic 不炸掉整趟 pass，
-            // 与并发段「panic 走 record_failure、不中止 pass」的语义保持一致。
-            let projected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::projector::run_projection_pass(
-                    &db, paths, &home, llm.as_ref().map(|l| &**l as &dyn crate::llm::LlmClient),
-                    &settings.projector, gate_open, now_ms)
-            }));
-            match projected {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!("projection pass failed: {e}"),
-                Err(_) => tracing::warn!("projection pass panicked; skipped this round"),
+            match crate::projector::run_projection_pass_concurrent(
+                &db, paths, &home, &rt, gate.clone(),
+                llm.clone(), &settings.projector, gate_open, now_ms) {
+                Ok(outcome) => {
+                    // 只有 gate 开、且本 pass 无 projection Throttled 失败时才推进时间戳，
+                    // 使被限流的项目下一 pass 仍 gate-open 立即重试。
+                    if gate_open && !outcome.throttled {
+                        set_meta_ms(&db, "last_projection_ms", now_ms)?;
+                    }
+                }
+                Err(e) => tracing::warn!("projection pass failed: {e}"),
             }
-            if gate_open { set_meta_ms(&db, "last_projection_ms", now_ms)?; }
         }
     }
 

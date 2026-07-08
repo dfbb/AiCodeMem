@@ -290,8 +290,26 @@ pub fn project_project(
         }
     }
 
-    // No hits → reclaim existing projection if present.
+    // hits 为空的两种情形要区分对待：
+    // - query 为空（缺 direction、无法检索）：若有 docs_hash 匹配的 body cache，
+    //   用它 reconcile 保留投影，不 reclaim（否则 gate 关闭时会误删）。
+    // - query 非空但检索 0 hits：无 wiki 证据支撑，仍按原语义 reclaim。
     if hits.is_empty() {
+        if query.trim().is_empty() {
+            if let Some(c) = cache::get_body(db, &root_key)? {
+                if c.docs_hash == docs_hash {
+                    // 用缓存 body reconcile，维持投影。
+                    let mem_path = safety::resolve_write_path(root, ".aicodemem/memory.md")?;
+                    reconcile_owned_file(&mem_path, &c.body)?;
+                    let agents = safety::resolve_write_path(root, "AGENTS.md")?;
+                    reconcile_import_file(&agents, &project_import_block_body())?;
+                    let hash = content_hash(&fence_body(&c.body));
+                    record_projection(db, client, Some(&root_key), &mem_path, &hash, None, now_ms)?;
+                    return Ok(());
+                }
+            }
+        }
+        // query 非空的 0 hits，或无可用 body cache：原语义 reclaim。
         if has_project_projection(db, root)? {
             reclaim_projection(db, root)?;
         }
@@ -816,5 +834,76 @@ mod tests {
         run_projection_pass(&db, &paths, &home, Some(&PanicLlm), &cfg,
             /*llm_gate_open=*/false, 100 * 86_400_000).unwrap();
         assert!(!block::has_managed_block(&std::fs::read_to_string(&mem).unwrap()), "stale reclaimed even with gate closed");
+    }
+
+    #[test]
+    fn empty_query_with_valid_body_cache_reconciles_not_reclaims() {
+        // llm=None + direction cache 缺失 → query 为空；body cache 有效 → 应保留投影。
+        let tmp = tempdir().unwrap();
+        let paths = crate::paths::Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        // 造一个真实项目根（有 docs 达标）。
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname='p'").unwrap();
+        std::fs::write(root.join("README.md"),
+            "This is a fairly long readme describing the project in enough detail to pass the min chars threshold. ".repeat(4)).unwrap();
+        let root_key = root.to_string_lossy().to_string();
+        // 预置有效 body cache：docs_hash 必须与 read_project_docs 一致。
+        let (_docs, docs_hash) = project_digest::read_project_docs(&root, 200).unwrap().unwrap();
+        cache::put_body(&db, &root_key, &cache::BodyCache {
+            docs_hash: docs_hash.clone(), hits_hash: None, body: "CACHED BODY".into(),
+        }, 1000).unwrap();
+        // 预置一条 projection 行（表示"已有投影"）。
+        let mem = crate::projector::safety::resolve_write_path(&root, ".aicodemem/memory.md").unwrap();
+
+        // llm=None 执行：direction cache 缺失 → query 空 → 应 reconcile 而非 reclaim。
+        project_project(&db, &paths, &root, ClientId::Codex, None,
+            &crate::config::ProjectorSettings::default(), 2000).unwrap();
+
+        // memory.md 应被写入缓存 body（保留投影）。
+        let written = std::fs::read_to_string(&mem).unwrap();
+        assert!(written.contains("CACHED BODY"), "query 为空 + 有效 body cache → reconcile 保留");
+    }
+
+    #[test]
+    fn nonempty_query_zero_hits_still_reclaims_despite_body_cache() {
+        // direction cache 有效（query 非空）但 wiki 无匹配 → 0 hits → 必须 reclaim，
+        // 即使 body cache 存在。
+        let tmp = tempdir().unwrap();
+        let paths = crate::paths::Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname='p'").unwrap();
+        std::fs::write(root.join("README.md"),
+            "Long enough readme content to pass the min chars threshold for project docs. ".repeat(4)).unwrap();
+        let root_key = root.to_string_lossy().to_string();
+        let (_docs, docs_hash) = project_digest::read_project_docs(&root, 200).unwrap().unwrap();
+        // 有效 direction cache → query 非空。
+        cache::put_direction(&db, &root_key, &cache::DirectionCache {
+            docs_hash: docs_hash.clone(),
+            direction: "some direction".into(),
+            keywords: vec!["nonexistentkeywordxyz".into()],
+        }, 1000).unwrap();
+        // body cache 也存在（但不该救场）。
+        cache::put_body(&db, &root_key, &cache::BodyCache {
+            docs_hash: docs_hash.clone(), hits_hash: None, body: "STALE".into(),
+        }, 1000).unwrap();
+        // 预置 projection 行，验证被 reclaim。
+        record_projection(&db, ClientId::Codex, Some(&root_key),
+            std::path::Path::new("x"), "h", None, 1000).unwrap();
+        assert!(has_project_projection(&db, &root).unwrap());
+
+        // wiki 无匹配 → 0 hits。llm=None：direction 来自缓存，query 非空。
+        project_project(&db, &paths, &root, ClientId::Codex, None,
+            &crate::config::ProjectorSettings::default(), 2000).unwrap();
+
+        assert!(!has_project_projection(&db, &root).unwrap(),
+            "query 非空 + 0 hits → 仍 reclaim，即使有 body cache");
     }
 }

@@ -11,6 +11,48 @@ use anyhow::{anyhow, Result};
 pub mod anthropic;
 pub mod openai;
 
+/// LLM 调用错误分类。包进 `anyhow::Error` 后，编排层用 `downcast_ref` 取分类。
+/// `Throttled` 是白名单——仅 429 / 瞬态 5xx / 传输错误（重试/降并发有意义）；
+/// 其余（其他 4xx、解析失败、非 JSON）一律 `Content`（非降级）。字符串仅作诊断，
+/// 绝不携带 api key 或响应正文。
+#[derive(Debug, Clone)]
+pub enum LlmError {
+    Throttled(String),
+    Content(String),
+}
+
+impl LlmError {
+    pub fn throttled(msg: impl Into<String>) -> Self { Self::Throttled(msg.into()) }
+    pub fn content(msg: impl Into<String>) -> Self { Self::Content(msg.into()) }
+}
+
+impl std::fmt::Display for LlmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Throttled(m) => write!(f, "llm throttled: {m}"),
+            Self::Content(m) => write!(f, "llm content error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for LlmError {}
+
+/// 分类结果的中间表示（不依赖 daemon::gate，供 Task 05/08 映射到 `Settlement`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmErrorKind {
+    Throttled,
+    Content,
+}
+
+/// 从 `anyhow::Error` 取分类：命中 `LlmError::Throttled` 才是 Throttled，
+/// 其余（含取不到 `LlmError` 的未预期错误）一律按 `Content`（兜底不降级）。
+pub fn llm_error_kind(err: &anyhow::Error) -> LlmErrorKind {
+    match err.downcast_ref::<LlmError>() {
+        Some(LlmError::Throttled(_)) => LlmErrorKind::Throttled,
+        _ => LlmErrorKind::Content,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub role: String,     // "system" | "user" | "assistant"
@@ -213,5 +255,27 @@ mod tests {
             model: "m".into(),
         };
         assert!(build_client(&cfg, &mk).is_err());
+    }
+
+    #[test]
+    fn llm_error_display_and_downcast() {
+        let e: anyhow::Error = LlmError::throttled("HTTP 429").into();
+        assert!(e.to_string().contains("429"));
+        assert!(matches!(e.downcast_ref::<LlmError>(), Some(LlmError::Throttled(_))));
+    }
+
+    #[test]
+    fn llm_error_kind_reads_throttled_and_content() {
+        let t: anyhow::Error = LlmError::throttled("x").into();
+        let c: anyhow::Error = LlmError::content("y").into();
+        assert_eq!(llm_error_kind(&t), LlmErrorKind::Throttled);
+        assert_eq!(llm_error_kind(&c), LlmErrorKind::Content);
+    }
+
+    #[test]
+    fn llm_error_kind_defaults_to_content_when_unclassified() {
+        // 没有附加 LlmError 的普通 anyhow 错误：兜底按 Content（非降级）。
+        let bare = anyhow!("some unexpected failure");
+        assert_eq!(llm_error_kind(&bare), LlmErrorKind::Content);
     }
 }

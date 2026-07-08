@@ -162,6 +162,7 @@ pub type ProgressFn<'a> = dyn Fn(&SessionScan, usize, usize) + 'a;
 /// Core one-pass body. `projection_home` overrides where global projections are
 /// written; `None` uses the real `$HOME` (production). `scan --testrun` passes a
 /// sandbox dir so it never touches real `~/.claude/CLAUDE.md` etc.
+#[allow(clippy::too_many_arguments)]
 fn run_once_inner(
     paths: &Paths,
     settings: &Settings,
@@ -265,7 +266,7 @@ fn run_once_inner(
     // === 提交段（主线程，占 &mut Db）===
     // per-session metrics 暂存，供 Task 09 的 testrun 回调用；本任务先只驱动 outcome。
     let mut per_session_metrics: Vec<(usize, LlmMetrics)> = Vec::new();
-    for (slot_i, outcome) in run_slot_idx.iter().zip(outcomes.into_iter()) {
+    for (slot_i, outcome) in run_slot_idx.iter().zip(outcomes) {
         let detail = &mut slots[*slot_i].detail;
         let client_id = crate::scanner::ClientId::parse(&detail.client).unwrap();
         match outcome.result {

@@ -78,7 +78,7 @@ impl AimdGate {
                 Settlement::Throttled => {
                     st.consecutive_ok = 0;
                     if st.limit > 1 {
-                        st.limit = (st.limit + 1) / 2; // 向上取整，>=1
+                        st.limit = st.limit.div_ceil(2); // 向上取整，>=1
                     }
                 }
                 Settlement::Other => { /* 不动 limit / consecutive_ok */ }

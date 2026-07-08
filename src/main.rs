@@ -192,7 +192,8 @@ fn run_testrun(
     println!("  llm tokens: input {}  ·  output {}  ·  total {}",
         metrics.input_tokens, metrics.output_tokens,
         metrics.input_tokens + metrics.output_tokens);
-    println!("  llm time:   {:.1}s", metrics.duration.as_secs_f64());
+    // 并发下各 call 的墙钟时间重叠相加，故为累计值，可能超过真实 elapsed。
+    println!("  llm time (cumulative): {:.1}s", metrics.duration.as_secs_f64());
 
     println!();
     println!("{}", aicodemem::daemon::progress::render_summary(

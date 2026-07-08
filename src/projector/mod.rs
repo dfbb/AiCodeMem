@@ -217,156 +217,6 @@ pub fn reclaim_projection(db: &Db, root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Retrieval-driven project projection pipeline.
-/// - Reads project docs; if insufficient and a projection exists, reclaims it.
-/// - Extracts direction/keywords (direction cache, keyed by docs_hash).
-/// - Searches wiki for relevant pages (up to 8 hits).
-/// - If no hits and a projection exists, reclaims it.
-/// - Distills memory from hits (body cache, keyed by docs_hash + hits_hash).
-/// - Writes `.aicodemem/memory.md` (owned) and `AGENTS.md` import block.
-///
-/// `llm=None` uses cached body only; returns `Ok(())` if no cache is available.
-pub fn project_project(
-    db: &Db,
-    paths: &Paths,
-    root: &Path,
-    client: ClientId,
-    llm: Option<&dyn LlmClient>,
-    settings: &crate::config::ProjectorSettings,
-    now_ms: i64,
-) -> Result<()> {
-    if detect::detect_project(root).is_none() {
-        return Ok(());
-    }
-    let root_key = root.to_string_lossy().to_string();
-
-    // 1) Read project docs. Insufficient → reclaim if projection exists.
-    let (docs, docs_hash) =
-        match project_digest::read_project_docs(root, settings.project_doc_min_chars)? {
-            Some(x) => x,
-            None => {
-                if has_project_projection(db, root)? {
-                    reclaim_projection(db, root)?;
-                }
-                return Ok(());
-            }
-        };
-
-    // 2) Direction/keywords — first-level cache (docs_hash).
-    let dcache = cache::get_direction(db, &root_key)?;
-    let (direction, keywords) = match &dcache {
-        Some(c) if c.docs_hash == docs_hash => (c.direction.clone(), c.keywords.clone()),
-        _ => match llm {
-            Some(llm) => {
-                let (dir, kw) = project_digest::extract_direction_keywords(llm, &docs)?;
-                cache::put_direction(
-                    db,
-                    &root_key,
-                    &cache::DirectionCache {
-                        docs_hash: docs_hash.clone(),
-                        direction: dir.clone(),
-                        keywords: kw.clone(),
-                    },
-                    now_ms,
-                )?;
-                (dir, kw)
-            }
-            // No LLM and no cached direction; fall through to body cache below.
-            None => (String::new(), Vec::new()),
-        },
-    };
-
-    // 3) Retrieve matching wiki pages (full body).
-    let query = if keywords.is_empty() {
-        direction.clone()
-    } else {
-        keywords.join(" ")
-    };
-    let mut hits: Vec<(String, String)> = Vec::new();
-    if !query.trim().is_empty() {
-        for h in crate::retrieval::search_combined(db, paths, &query, 8)? {
-            if let Ok(body) = std::fs::read_to_string(paths.wiki_dir().join(&h.path)) {
-                hits.push((h.path, body));
-            }
-        }
-    }
-
-    // hits 为空的两种情形要区分对待：
-    // - query 为空（缺 direction、无法检索）：若有 docs_hash 匹配的 body cache，
-    //   用它 reconcile 保留投影，不 reclaim（否则 gate 关闭时会误删）。
-    // - query 非空但检索 0 hits：无 wiki 证据支撑，仍按原语义 reclaim。
-    if hits.is_empty() {
-        if query.trim().is_empty() {
-            if let Some(c) = cache::get_body(db, &root_key)? {
-                if c.docs_hash == docs_hash {
-                    // 用缓存 body reconcile，维持投影。
-                    let mem_path = safety::resolve_write_path(root, ".aicodemem/memory.md")?;
-                    reconcile_owned_file(&mem_path, &c.body)?;
-                    let agents = safety::resolve_write_path(root, "AGENTS.md")?;
-                    reconcile_import_file(&agents, &project_import_block_body())?;
-                    let hash = content_hash(&fence_body(&c.body));
-                    record_projection(db, client, Some(&root_key), &mem_path, &hash, None, now_ms)?;
-                    return Ok(());
-                }
-            }
-        }
-        // query 非空的 0 hits，或无可用 body cache：原语义 reclaim。
-        if has_project_projection(db, root)? {
-            reclaim_projection(db, root)?;
-        }
-        return Ok(());
-    }
-
-    let hits_hash = content_hash(
-        &hits
-            .iter()
-            .map(|(p, b)| format!("{p}\n{b}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-
-    // 4) Distill memory — second-level cache (docs_hash + hits_hash).
-    let bcache = cache::get_body(db, &root_key)?;
-    let body = match &bcache {
-        Some(c)
-            if c.docs_hash == docs_hash
-                && c.hits_hash.as_deref() == Some(hits_hash.as_str()) =>
-        {
-            c.body.clone()
-        }
-        _ => match llm {
-            Some(llm) => {
-                let m = project_digest::distill_project_memory(llm, &hits, &direction)?;
-                cache::put_body(
-                    db,
-                    &root_key,
-                    &cache::BodyCache {
-                        docs_hash: docs_hash.clone(),
-                        hits_hash: Some(hits_hash.clone()),
-                        body: m.clone(),
-                    },
-                    now_ms,
-                )?;
-                m
-            }
-            None => match &bcache {
-                Some(c) => c.body.clone(),
-                None => return Ok(()),
-            },
-        },
-    };
-
-    // 5) Write memory.md (owned) + AGENTS.md import block.
-    let mem_path = safety::resolve_write_path(root, ".aicodemem/memory.md")?;
-    reconcile_owned_file(&mem_path, &body)?;
-    let agents = safety::resolve_write_path(root, "AGENTS.md")?;
-    reconcile_import_file(&agents, &project_import_block_body())?;
-
-    let hash = content_hash(&fence_body(&body));
-    record_projection(db, client, Some(&root_key), &mem_path, &hash, None, now_ms)?;
-    Ok(())
-}
-
 /// Deterministic import block body for project AGENTS.md.
 /// Always includes "@.aicodemem/memory.md" plus the discoverability note
 /// (passing empty string guarantees a note is returned).
@@ -375,92 +225,8 @@ fn project_import_block_body() -> String {
     format!("@.aicodemem/memory.md\n\n{note}")
 }
 
-// ---------------------------------------------------------------------------
-// run_projection_pass: orchestrate global digest + project projections + reclaim
-// ---------------------------------------------------------------------------
-
-/// llm_gate_open=false 时不做 LLM 提炼/浓缩，只用缓存 body reconcile 已有目标 + 回收超期项目。
-pub fn run_projection_pass(
-    db: &Db,
-    paths: &Paths,
-    home: &Path,
-    llm: Option<&dyn LlmClient>,
-    settings: &crate::config::ProjectorSettings,
-    llm_gate_open: bool,
-    now_ms: i64,
-) -> Result<()> {
-    // 全局 digest：门控开则可提炼；门控关则传 None 只 reconcile（用缓存 body）。
-    let global_llm = if llm_gate_open { llm } else { None };
-    if let Err(e) = project_global_digest(db, paths, home, global_llm, now_ms) {
-        tracing::warn!("global digest projection failed: {e}");
-    }
-    // 候选项目：门控开则跑完整管线；门控关则用缓存 reconcile。
-    for (root, kind) in active::projection_candidates(db, settings.project_recency_days, now_ms)? {
-        let client = client_for_root(&kind);
-        if let Err(e) = project_project(db, paths, &root, client, global_llm, settings, now_ms) {
-            tracing::warn!("project projection failed for {}: {e}", root.display());
-        }
-    }
-    // 超期回收：每轮都做，不受门控。
-    for root in active::stale_projects(db, settings.project_recency_days, now_ms)? {
-        if let Err(e) = reclaim_projection(db, &root) {
-            tracing::warn!("reclaim failed for {}: {e}", root.display());
-        }
-    }
-    Ok(())
-}
-
 /// 项目投影归属客户端：项目模式写 AGENTS.md（Codex/OpenCode 家族），统一记为 Codex。
 fn client_for_root(_kind: &detect::ProjectKind) -> ClientId { ClientId::Codex }
-
-/// 全局 digest 投影。素材哈希命中 body 缓存 → 跳过 LLM，直接用缓存 body reconcile；
-/// 否则（且 llm 可用）提炼 → 更新缓存 → reconcile。llm=None 且无缓存时无事可做。
-pub fn project_global_digest(
-    db: &Db,
-    paths: &Paths,
-    home: &Path,
-    llm: Option<&dyn LlmClient>,
-    now_ms: i64,
-) -> Result<()> {
-    let (material, docs_hash) = global_digest::collect_global_material(paths)?;
-    let cached = cache::get_body(db, cache::GLOBAL_TARGET)?;
-    let body = match &cached {
-        Some(c) if c.docs_hash == docs_hash => c.body.clone(),
-        _ => match llm {
-            Some(llm) => {
-                let d = global_digest::distill_global_digest(llm, &material)?;
-                cache::put_body(
-                    db,
-                    cache::GLOBAL_TARGET,
-                    &cache::BodyCache {
-                        docs_hash: docs_hash.clone(),
-                        hits_hash: None,
-                        body: d.clone(),
-                    },
-                    now_ms,
-                )?;
-                d
-            }
-            None => match &cached {
-                Some(c) => c.body.clone(),
-                None => return Ok(()),
-            },
-        },
-    };
-    let hash = content_hash(&body);
-    for target in global_targets(home) {
-        reconcile_owned_file(&target.standalone, &body)?;
-        let import_name = target
-            .standalone
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("standalone path has no file name"))?
-            .to_string_lossy()
-            .to_string();
-        reconcile_import_file(&target.import_file, &format!("@{import_name}"))?;
-        record_projection(db, target.client, None, &target.standalone, &hash, None, now_ms)?;
-    }
-    Ok(())
-}
 
 // ---------------------------------------------------------------------------
 // run_projection_pass_concurrent: 两轮 fan-out 并发投影（项目间并发、项目内串行）
@@ -516,6 +282,7 @@ async fn futures_join_all<T: Send + 'static>(
 }
 
 /// global digest：db 段（材料/缓存）主线程，distill 走 gate。
+#[allow(clippy::too_many_arguments)]
 fn project_global_digest_concurrent(
     db: &Db, paths: &Paths, home: &Path, rt: &tokio::runtime::Runtime,
     gate: &Arc<crate::daemon::gate::AimdGate>,
@@ -567,6 +334,7 @@ fn reconcile_project_body(db: &Db, root: &Path, client: ClientId, body: &str, no
 
 /// 并发版投影 pass：global digest（串行，走 gate）→ 项目两轮 fan-out。
 /// 返回本 pass 是否发生过 projection LLM 的 Throttled 失败。
+#[allow(clippy::too_many_arguments)]
 pub fn run_projection_pass_concurrent(
     db: &Db,
     paths: &Paths,
@@ -666,11 +434,12 @@ pub fn run_projection_pass_concurrent(
     struct DistillJob { i: usize, hits: Vec<(String, String)>, hits_hash: String, direction: String }
     let mut distill_jobs: Vec<DistillJob> = Vec::new();
     // 记录直接可 reconcile（缓存命中）或应 reclaim 的项目，在此 db 段处理。
-    for i in 0..ctxs.len() {
-        if !ctxs[i].alive { continue; }
-        let root_key = ctxs[i].root.to_string_lossy().to_string();
-        let query = if ctxs[i].keywords.is_empty() { ctxs[i].direction.clone() }
-                    else { ctxs[i].keywords.join(" ") };
+    // 只读 ctxs[i] 字段（不改），但需 i 供 DistillJob 在轮 2 回索引，故用 enumerate。
+    for (i, ctx) in ctxs.iter().enumerate() {
+        if !ctx.alive { continue; }
+        let root_key = ctx.root.to_string_lossy().to_string();
+        let query = if ctx.keywords.is_empty() { ctx.direction.clone() }
+                    else { ctx.keywords.join(" ") };
         let mut hits: Vec<(String, String)> = Vec::new();
         if !query.trim().is_empty() {
             for h in crate::retrieval::search_combined(db, paths, &query, 8)? {
@@ -683,27 +452,27 @@ pub fn run_projection_pass_concurrent(
             // Task 10 修复：query 空 + 有效 body cache → reconcile 保留；否则 reclaim。
             if query.trim().is_empty() {
                 if let Some(c) = cache::get_body(db, &root_key)? {
-                    if c.docs_hash == ctxs[i].docs_hash {
-                        reconcile_project_body(db, &ctxs[i].root, ctxs[i].client, &c.body, now_ms)?;
+                    if c.docs_hash == ctx.docs_hash {
+                        reconcile_project_body(db, &ctx.root, ctx.client, &c.body, now_ms)?;
                         continue;
                     }
                 }
             }
-            if has_project_projection(db, &ctxs[i].root)? { reclaim_projection(db, &ctxs[i].root)?; }
+            if has_project_projection(db, &ctx.root)? { reclaim_projection(db, &ctx.root)?; }
             continue;
         }
         let hits_hash = content_hash(&hits.iter().map(|(p,b)| format!("{p}\n{b}"))
             .collect::<Vec<_>>().join("\n"));
         // body 缓存命中 → 直接 reconcile，不需 distill。
         if let Some(c) = cache::get_body(db, &root_key)? {
-            if c.docs_hash == ctxs[i].docs_hash && c.hits_hash.as_deref() == Some(hits_hash.as_str()) {
-                reconcile_project_body(db, &ctxs[i].root, ctxs[i].client, &c.body, now_ms)?;
+            if c.docs_hash == ctx.docs_hash && c.hits_hash.as_deref() == Some(hits_hash.as_str()) {
+                reconcile_project_body(db, &ctx.root, ctx.client, &c.body, now_ms)?;
                 continue;
             }
         }
         // 需要 distill（轮 2）——仅当有 llm。
         if global_llm.is_some() {
-            distill_jobs.push(DistillJob { i, hits, hits_hash, direction: ctxs[i].direction.clone() });
+            distill_jobs.push(DistillJob { i, hits, hits_hash, direction: ctx.direction.clone() });
         }
     }
 
@@ -760,6 +529,48 @@ mod tests {
     use crate::db::Db;
     use crate::scanner::ClientId;
     use tempfile::tempdir;
+
+    // ---------------------------------------------------------------------------
+    // 辅助：预建三个全局 client 子目录（并发版 global digest 需要它们存在）。
+    // ---------------------------------------------------------------------------
+    fn setup_home(base: &std::path::Path) -> std::path::PathBuf {
+        let home = base.join("home");
+        for d in [".claude", ".codex", ".config/opencode"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        home
+    }
+
+    // ---------------------------------------------------------------------------
+    // 辅助：单线程 runtime + 满并发 gate 跑一轮并发投影 pass。
+    // 串行版三个函数已删除，测试统一走 run_projection_pass_concurrent。
+    // ---------------------------------------------------------------------------
+    fn run_pass(
+        db: &Db,
+        paths: &Paths,
+        home: &std::path::Path,
+        llm: Option<Arc<dyn LlmClient>>,
+        llm_gate_open: bool,
+        now_ms: i64,
+    ) -> ProjectionOutcome {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let gate = crate::daemon::gate::AimdGate::new(crate::daemon::gate::MAX_CONCURRENCY);
+        run_projection_pass_concurrent(
+            db,
+            paths,
+            home,
+            &rt,
+            gate,
+            llm,
+            &crate::config::ProjectorSettings::default(),
+            llm_gate_open,
+            now_ms,
+        )
+        .unwrap()
+    }
 
     #[test]
     fn reconcile_owned_creates_updates_and_protects() {
@@ -826,10 +637,12 @@ mod tests {
 
     #[test]
     fn global_digest_projects_and_is_llm_idempotent() {
-        struct FakeLlm(std::sync::atomic::AtomicUsize);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // 计数器共享给 Arc<dyn LlmClient>，pass 结束后读取调用次数。
+        struct FakeLlm(Arc<AtomicUsize>);
         impl crate::llm::LlmClient for FakeLlm {
             fn chat(&self, _r: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(crate::llm::ChatResponse { content: "- shared lesson".into(), ..Default::default() })
             }
         }
@@ -840,18 +653,19 @@ mod tests {
         std::fs::create_dir_all(paths.wiki_dir().join("pitfalls")).unwrap();
         std::fs::write(paths.wiki_dir().join("pitfalls/a.md"), "---\ntier: procedural\n---\navoid X").unwrap();
         let db = Db::open(&paths.db()).unwrap();
-        let home = tmp.path().join("home");
-        for d in [".claude", ".codex", ".config/opencode"] { std::fs::create_dir_all(home.join(d)).unwrap(); }
-        let llm = FakeLlm(std::sync::atomic::AtomicUsize::new(0));
+        let home = setup_home(tmp.path());
+        let count = Arc::new(AtomicUsize::new(0));
+        let llm: Arc<dyn LlmClient> = Arc::new(FakeLlm(count.clone()));
 
-        project_global_digest(&db, &paths, &home, Some(&llm), 1000).unwrap();
+        // 无候选项目，只跑 global digest；并发版内部串行走 gate 调 LLM 一次。
+        run_pass(&db, &paths, &home, Some(llm.clone()), true, 1000);
         let sa = std::fs::read_to_string(home.join(".claude/aicodemem.md")).unwrap();
         assert!(sa.contains("shared lesson") && sa.contains(PROJECTION_NOTICE));
         let imp = std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
         assert!(imp.contains("@aicodemem.md"));
         // 素材未变 → 第二次不再调 LLM（复用缓存 body），文件仍在
-        project_global_digest(&db, &paths, &home, Some(&llm), 2000).unwrap();
-        assert_eq!(llm.0.load(std::sync::atomic::Ordering::SeqCst), 1, "material unchanged => LLM called once");
+        run_pass(&db, &paths, &home, Some(llm.clone()), true, 2000);
+        assert_eq!(count.load(Ordering::SeqCst), 1, "material unchanged => LLM called once");
     }
 
     #[test]
@@ -869,17 +683,18 @@ mod tests {
         std::fs::create_dir_all(paths.wiki_dir().join("pitfalls")).unwrap();
         std::fs::write(paths.wiki_dir().join("pitfalls/a.md"), "---\ntier: procedural\n---\navoid X").unwrap();
         let db = Db::open(&paths.db()).unwrap();
-        let home = tmp.path().join("home");
-        for d in [".claude", ".codex", ".config/opencode"] { std::fs::create_dir_all(home.join(d)).unwrap(); }
+        let home = setup_home(tmp.path());
         // 先用可用 LLM 建立缓存
         struct Once; impl crate::llm::LlmClient for Once {
             fn chat(&self, _r: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> {
                 Ok(crate::llm::ChatResponse { content: "- shared lesson".into(), ..Default::default() }) } }
-        project_global_digest(&db, &paths, &home, Some(&Once), 1000).unwrap();
+        let once: Arc<dyn LlmClient> = Arc::new(Once);
+        run_pass(&db, &paths, &home, Some(once), true, 1000);
         // 删掉 import 文件
         std::fs::remove_file(home.join(".claude/CLAUDE.md")).unwrap();
         // 素材未变 → 不调 LLM（PanicLlm），但 import 被 reconcile 恢复
-        project_global_digest(&db, &paths, &home, Some(&PanicLlm), 2000).unwrap();
+        let panic_llm: Arc<dyn LlmClient> = Arc::new(PanicLlm);
+        run_pass(&db, &paths, &home, Some(panic_llm), true, 2000);
         assert!(std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap().contains("@aicodemem.md"));
     }
 
@@ -946,9 +761,14 @@ mod tests {
     #[test]
     fn project_project_full_pipeline_and_caching() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        // 并发版一轮 pass 既跑 global digest 又跑项目管线，三种 prompt 都会命中 LLM：
+        //   - extract_direction_keywords：prompt 含 "DIRECTION:"       → dir 计数
+        //   - distill_global_digest：prompt 含 "cross-project"          → global 计数（不断言）
+        //   - distill_project_memory：以上都不含                         → mem 计数
+        // 计数器共享给 Arc<dyn LlmClient>，pass 结束后读取。
         struct CountLlm {
-            dir: AtomicUsize,
-            mem: AtomicUsize,
+            dir: Arc<AtomicUsize>,
+            mem: Arc<AtomicUsize>,
         }
         impl crate::llm::LlmClient for CountLlm {
             fn chat(
@@ -960,6 +780,12 @@ mod tests {
                     self.dir.fetch_add(1, Ordering::SeqCst);
                     Ok(crate::llm::ChatResponse {
                         content: "DIRECTION: web\nKEYWORDS: axum, sqlite".into(),
+                        ..Default::default()
+                    })
+                } else if c.contains("cross-project") {
+                    // global digest：不计入 dir/mem，返回任意 body。
+                    Ok(crate::llm::ChatResponse {
+                        content: "- global lesson".into(),
                         ..Default::default()
                     })
                 } else {
@@ -974,64 +800,32 @@ mod tests {
         let tmp = tempdir().unwrap();
         let paths = crate::paths::Paths::new(tmp.path().join(".aicodemem"));
         paths.ensure_layout().unwrap();
-        crate::wiki::init_wiki(&paths).unwrap();
-        // Wiki page that can be matched by "axum" or "sqlite"
-        std::fs::create_dir_all(paths.wiki_dir().join("pitfalls")).unwrap();
-        std::fs::write(
-            paths.wiki_dir().join("pitfalls/axum.md"),
-            "---\ntier: procedural\n---\naxum sqlite pooling pitfall",
-        )
-        .unwrap();
-        crate::retrieval::fts::reindex_all(&Db::open(&paths.db()).unwrap(), &paths).unwrap();
-        // Project root with enough docs
-        let root = tmp.path().join("proj");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
-        std::fs::write(
-            root.join("README.md"),
-            format!("axum sqlite service. {}", "detail ".repeat(40)),
-        )
-        .unwrap();
         let db = Db::open(&paths.db()).unwrap();
-        let cfg = crate::config::ProjectorSettings::default();
-        let llm = CountLlm {
-            dir: AtomicUsize::new(0),
-            mem: AtomicUsize::new(0),
-        };
+        // Wiki page that can be matched by "axum"
+        setup_wiki_with_page(&paths, &db, "axum");
+        // Project root registered as active candidate, README 含 "axum" 且够长。
+        let root = tmp.path().join("proj");
+        make_candidate(&root, &db, "axum", 1000);
+        let home = setup_home(tmp.path());
+        let dir = Arc::new(AtomicUsize::new(0));
+        let mem = Arc::new(AtomicUsize::new(0));
+        let llm: Arc<dyn LlmClient> = Arc::new(CountLlm { dir: dir.clone(), mem: mem.clone() });
 
-        project_project(
-            &db,
-            &paths,
-            &root,
-            ClientId::ClaudeCode,
-            Some(&llm),
-            &cfg,
-            1000,
-        )
-        .unwrap();
+        run_pass(&db, &paths, &home, Some(llm.clone()), true, 1000);
         // memory.md written with fence + AGENTS.md import
-        let mem = std::fs::read_to_string(root.join(".aicodemem/memory.md")).unwrap();
-        assert!(mem.contains("project lesson") && mem.contains(PROJECTION_NOTICE));
+        let mem_txt = std::fs::read_to_string(root.join(".aicodemem/memory.md")).unwrap();
+        assert!(mem_txt.contains("project lesson") && mem_txt.contains(PROJECTION_NOTICE));
         let ag = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
         assert!(ag.contains("@.aicodemem/memory.md"));
-        // Second run: docs and hits unchanged → neither LLM called again
-        project_project(
-            &db,
-            &paths,
-            &root,
-            ClientId::ClaudeCode,
-            Some(&llm),
-            &cfg,
-            2000,
-        )
-        .unwrap();
+        // Second run: docs and hits unchanged → 二级缓存生效，dir/mem 均不再新增。
+        run_pass(&db, &paths, &home, Some(llm.clone()), true, 2000);
         assert_eq!(
-            llm.dir.load(Ordering::SeqCst),
+            dir.load(Ordering::SeqCst),
             1,
             "direction LLM cached by docs_hash"
         );
         assert_eq!(
-            llm.mem.load(Ordering::SeqCst),
+            mem.load(Ordering::SeqCst),
             1,
             "memory LLM cached by docs_hash+hits_hash"
         );
@@ -1047,6 +841,8 @@ mod tests {
         std::fs::create_dir_all(root.join(".aicodemem")).unwrap();
         std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
         let db = Db::open(&paths.db()).unwrap();
+        // 注册为活跃候选，让并发 pass 处理它。
+        active::record_active_project(&db, &root, detect::ProjectKind::Rust, 2000).unwrap();
         // Pre-create a managed projection
         let mem = root.join(".aicodemem/memory.md");
         std::fs::write(
@@ -1071,7 +867,9 @@ mod tests {
         .unwrap();
         // README too short → docs insufficient → should reclaim
         std::fs::write(root.join("README.md"), "short").unwrap();
-        let cfg = crate::config::ProjectorSettings::default();
+        let home = setup_home(tmp.path());
+        // llm 可用但门控关闭：global_llm=None，候选 need_extract=false → 不调 LLM，
+        // reclaim 在轮前 db 段完成。PanicLlm 保证 reclaim 路径确实不触碰 LLM。
         struct PanicLlm;
         impl crate::llm::LlmClient for PanicLlm {
             fn chat(
@@ -1081,16 +879,8 @@ mod tests {
                 panic!("no LLM on reclaim")
             }
         }
-        project_project(
-            &db,
-            &paths,
-            &root,
-            ClientId::ClaudeCode,
-            Some(&PanicLlm),
-            &cfg,
-            2000,
-        )
-        .unwrap();
+        let llm: Arc<dyn LlmClient> = Arc::new(PanicLlm);
+        run_pass(&db, &paths, &home, Some(llm), false, 2000);
         assert!(
             !block::has_managed_block(&std::fs::read_to_string(&mem).unwrap()),
             "stale memory reclaimed"
@@ -1104,8 +894,7 @@ mod tests {
         paths.ensure_layout().unwrap();
         crate::wiki::init_wiki(&paths).unwrap();
         let db = Db::open(&paths.db()).unwrap();
-        let home = tmp.path().join("home");
-        for d in [".claude", ".codex", ".config/opencode"] { std::fs::create_dir_all(home.join(d)).unwrap(); }
+        let home = setup_home(tmp.path());
 
         // 一个超期项目，已有托管 memory + projections 行 → pass 应回收（即使 LLM 门控关闭）。
         let root = tmp.path().join("stale");
@@ -1115,13 +904,12 @@ mod tests {
         std::fs::write(&mem, block::write_managed_block(None, &fence_body("old")).unwrap()).unwrap();
         record_projection(&db, ClientId::ClaudeCode, Some(&root.to_string_lossy()), &mem, "h", None, 1).unwrap();
         active::record_active_project(&db, &root, crate::projector::detect::ProjectKind::Rust, 1).unwrap(); // last_seen 很早
-        let cfg = crate::config::ProjectorSettings::default();
 
         struct PanicLlm; impl crate::llm::LlmClient for PanicLlm {
             fn chat(&self, _r: &crate::llm::ChatRequest) -> anyhow::Result<crate::llm::ChatResponse> { panic!("gate closed => no LLM") } }
-        // LLM 门控关闭：不调 LLM，但 stale reclaim 仍执行。
-        run_projection_pass(&db, &paths, &home, Some(&PanicLlm), &cfg,
-            /*llm_gate_open=*/false, 100 * 86_400_000).unwrap();
+        // LLM 门控关闭：global_llm=None，不调 LLM；stale reclaim 每轮无条件执行。
+        let llm: Arc<dyn LlmClient> = Arc::new(PanicLlm);
+        run_pass(&db, &paths, &home, Some(llm), false, 100 * 86_400_000);
         assert!(!block::has_managed_block(&std::fs::read_to_string(&mem).unwrap()), "stale reclaimed even with gate closed");
     }
 
@@ -1140,17 +928,19 @@ mod tests {
         std::fs::write(root.join("README.md"),
             "This is a fairly long readme describing the project in enough detail to pass the min chars threshold. ".repeat(4)).unwrap();
         let root_key = root.to_string_lossy().to_string();
+        // 注册为活跃候选，让并发 pass 处理它。
+        active::record_active_project(&db, &root, detect::ProjectKind::Rust, 2000).unwrap();
         // 预置有效 body cache：docs_hash 必须与 read_project_docs 一致。
         let (_docs, docs_hash) = project_digest::read_project_docs(&root, 200).unwrap().unwrap();
         cache::put_body(&db, &root_key, &cache::BodyCache {
             docs_hash: docs_hash.clone(), hits_hash: None, body: "CACHED BODY".into(),
         }, 1000).unwrap();
-        // 预置一条 projection 行（表示"已有投影"）。
         let mem = crate::projector::safety::resolve_write_path(&root, ".aicodemem/memory.md").unwrap();
+        let home = setup_home(tmp.path());
 
-        // llm=None 执行：direction cache 缺失 → query 空 → 应 reconcile 而非 reclaim。
-        project_project(&db, &paths, &root, ClientId::Codex, None,
-            &crate::config::ProjectorSettings::default(), 2000).unwrap();
+        // llm=None 执行：轮前无 direction 缓存且无 llm → query 空；轮间 db 段命中
+        // Task 10 分支：body cache docs_hash 匹配 → reconcile 保留（不 reclaim）。
+        run_pass(&db, &paths, &home, None, false, 2000);
 
         // memory.md 应被写入缓存 body（保留投影）。
         let written = std::fs::read_to_string(&mem).unwrap();
@@ -1172,6 +962,8 @@ mod tests {
         std::fs::write(root.join("README.md"),
             "Long enough readme content to pass the min chars threshold for project docs. ".repeat(4)).unwrap();
         let root_key = root.to_string_lossy().to_string();
+        // 注册为活跃候选，让并发 pass 处理它。
+        active::record_active_project(&db, &root, detect::ProjectKind::Rust, 2000).unwrap();
         let (_docs, docs_hash) = project_digest::read_project_docs(&root, 200).unwrap().unwrap();
         // 有效 direction cache → query 非空。
         cache::put_direction(&db, &root_key, &cache::DirectionCache {
@@ -1187,10 +979,11 @@ mod tests {
         record_projection(&db, ClientId::Codex, Some(&root_key),
             std::path::Path::new("x"), "h", None, 1000).unwrap();
         assert!(has_project_projection(&db, &root).unwrap());
+        let home = setup_home(tmp.path());
 
-        // wiki 无匹配 → 0 hits。llm=None：direction 来自缓存，query 非空。
-        project_project(&db, &paths, &root, ClientId::Codex, None,
-            &crate::config::ProjectorSettings::default(), 2000).unwrap();
+        // wiki 无匹配 → 0 hits。llm=None：direction 来自缓存（docs_hash 匹配 →
+        // need_extract=false），query 非空 → 轮间 db 段走 Task 10 的 reclaim 分支。
+        run_pass(&db, &paths, &home, None, false, 2000);
 
         assert!(!has_project_projection(&db, &root).unwrap(),
             "query 非空 + 0 hits → 仍 reclaim，即使有 body cache");

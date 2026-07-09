@@ -6,6 +6,7 @@ use crate::scanner::quiet::detect_state;
 use crate::scanner::{cursor, Cursor, HistoryReader, Message, SessionRef, SessionState};
 use anyhow::Result;
 
+#[derive(Clone)]
 pub struct ScanItem {
     pub session: SessionRef,
     pub messages: Vec<Message>,

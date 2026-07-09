@@ -1,4 +1,5 @@
 //! Daemon scheduler + one-pass orchestration.
+pub mod gate;
 pub mod progress;
 pub mod reset;
 
@@ -7,13 +8,100 @@ use crate::crypto::MasterKey;
 use crate::db::Db;
 use crate::extractor::signals::{detect_signals, should_promote};
 use crate::extractor::tiering::{decide_tier, IngestTier};
-use crate::llm::LlmClient;
+use crate::daemon::gate::{AimdGate, Settlement, MAX_CONCURRENCY};
+use crate::llm::{ChatResponse, LlmClient, LlmErrorKind, LlmMetrics};
 use crate::paths::Paths;
 use crate::retrieval::fts::reindex_all;
 use crate::scanner::run::scan_jsonl_once;
 use crate::scanner::HistoryReader;
 use anyhow::Result;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// 被限流的 session 最多重排次数；超过后记为失败。
+const MAX_THROTTLE_REQUEUE: usize = 3;
+
+/// 并发段一个 session 的产出：prepared 回配 + chat 结果分类 + 本 session 聚合 metrics。
+struct ChatOutcome {
+    prepared: crate::extractor::ingest::PreparedSession,
+    result: std::result::Result<ChatResponse, LlmErrorKind>,
+    metrics: LlmMetrics,
+}
+
+/// 把 LlmErrorKind 映射到 gate 结算分类。
+fn settlement_for(kind: LlmErrorKind) -> Settlement {
+    match kind {
+        LlmErrorKind::Throttled => Settlement::Throttled,
+        LlmErrorKind::Content => Settlement::Other, // 内容错误不降 limit
+    }
+}
+
+/// 并发跑所有 prepared 的 chat，含限流重排（复用同一 prompt，最多
+/// MAX_THROTTLE_REQUEUE 次）。只做网络往返 + gate，绝不碰 Db。返回顺序与输入一致。
+/// prepared 不 move 进 task（只 move chat 所需的 ChatRequest），留外层按序回配，
+/// 使 task panic（JoinError）也能拿回 prepared 走 record_failure。
+async fn ingest_all(
+    gate: Arc<AimdGate>,
+    client: Arc<dyn LlmClient>,
+    prepared: Vec<crate::extractor::ingest::PreparedSession>,
+) -> Vec<ChatOutcome> {
+    use crate::extractor::ingest::build_ingest_chat_request;
+    // prompt 是 chat 唯一所需输入；clone 出来 move 进 task，prepared 留外层。
+    let reqs: Vec<crate::llm::ChatRequest> =
+        prepared.iter().map(|p| build_ingest_chat_request(&p.prompt)).collect();
+
+    let mut handles = Vec::with_capacity(reqs.len());
+    for req in reqs {
+        let gate = gate.clone();
+        let client = client.clone();
+        handles.push(tokio::spawn(async move {
+            let mut metrics = LlmMetrics::default();
+            loop {
+                let permit = gate.acquire().await;
+                let client2 = client.clone();
+                let req2 = req.clone();
+                // permit move 进 blocking 闭包：与 chat 同生命周期。
+                let (res, dur) = tokio::task::spawn_blocking(move || {
+                    let start = Instant::now();
+                    let r = client2.chat(&req2);
+                    let s = match &r {
+                        Ok(_) => Settlement::Ok,
+                        Err(e) => settlement_for(crate::llm::llm_error_kind(e)),
+                    };
+                    permit.settle(s);
+                    (r, start.elapsed())
+                }).await.expect("chat blocking task panicked");
+                metrics.calls += 1;
+                metrics.duration += dur;
+                match res {
+                    Ok(resp) => {
+                        metrics.input_tokens += resp.usage.input_tokens;
+                        metrics.output_tokens += resp.usage.output_tokens;
+                        return (Ok(resp), metrics);
+                    }
+                    Err(e) => {
+                        let kind = crate::llm::llm_error_kind(&e);
+                        if kind == LlmErrorKind::Throttled && metrics.calls <= MAX_THROTTLE_REQUEUE {
+                            continue;
+                        }
+                        return (Err(kind), metrics);
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut outcomes = Vec::with_capacity(prepared.len());
+    for (prep, handle) in prepared.into_iter().zip(handles) {
+        let (result, metrics) = match handle.await {
+            Ok(t) => t,
+            // 外层 async task 本身 panic（罕见）：记为 Content，提交段 record_failure。
+            Err(_join) => (Err(LlmErrorKind::Content), LlmMetrics::default()),
+        };
+        outcomes.push(ChatOutcome { prepared: prep, result, metrics });
+    }
+    outcomes
+}
 
 /// Outcome of processing one session this pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +115,7 @@ pub enum SessionOutcome {
 }
 
 /// Per-session scan detail, collected for diagnostics (`scan --testrun`).
+#[derive(Clone)]
 pub struct SessionScan {
     pub client: String,
     pub session_id: String,
@@ -61,9 +150,9 @@ pub fn run_once_with(
     _mk: &MasterKey,
     now_ms: i64,
     readers: Vec<Box<dyn HistoryReader>>,
-    llm: Option<&dyn LlmClient>,
+    llm: Option<Arc<dyn LlmClient>>,
 ) -> Result<ScanSummary> {
-    run_once_inner(paths, settings, _mk, now_ms, readers, llm, None, None, None)
+    run_once_inner(paths, settings, _mk, now_ms, readers, llm, None, None, None, None)
 }
 
 /// Called after each session is processed, for live progress. Args: the
@@ -73,16 +162,18 @@ pub type ProgressFn<'a> = dyn Fn(&SessionScan, usize, usize) + 'a;
 /// Core one-pass body. `projection_home` overrides where global projections are
 /// written; `None` uses the real `$HOME` (production). `scan --testrun` passes a
 /// sandbox dir so it never touches real `~/.claude/CLAUDE.md` etc.
+#[allow(clippy::too_many_arguments)]
 fn run_once_inner(
     paths: &Paths,
     settings: &Settings,
     _mk: &MasterKey,
     now_ms: i64,
     readers: Vec<Box<dyn HistoryReader>>,
-    llm: Option<&dyn LlmClient>,
+    llm: Option<Arc<dyn LlmClient>>,
     projection_home: Option<std::path::PathBuf>,
     progress: Option<&ProgressFn>,
     session_filter: Option<&str>,
+    session_metrics: Option<&mut Vec<Option<crate::llm::LlmMetrics>>>,
 ) -> Result<ScanSummary> {
     let mut db = Db::open(&paths.db())?;
     // Crash recovery first.
@@ -90,12 +181,20 @@ fn run_once_inner(
 
     let items = scan_jsonl_once(&db, &readers, settings.scan.quiet_period_secs,
         settings.scan.max_ingest_retries, now_ms, session_filter)?;
+
+    // === 准备段（主线程，占 db）===
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let gate = AimdGate::new(MAX_CONCURRENCY);
+
     let sessions = items.len();
     let mut ingested = 0;
-    let mut scanned: Vec<SessionScan> = Vec::with_capacity(items.len());
     let mut pages_written: Vec<String> = Vec::new();
 
-    for (idx, item) in items.iter().enumerate() {
+    // prepared 为 Some 表示该 session 进并发池；None 表示已就地处理（Skip/llm=None/prepare 失败）。
+    struct Slot { detail: SessionScan, prepared: Option<crate::extractor::ingest::PreparedSession> }
+    let mut slots: Vec<Slot> = Vec::with_capacity(items.len());
+
+    for item in items.into_iter() {
         let signals = detect_signals(&item.messages, &settings.extract);
         // Persist BEFORE tiering so cross-session frequency (and this very session)
         // is visible to should_promote. INSERT OR IGNORE => retry never double-counts.
@@ -127,38 +226,94 @@ fn run_once_inner(
         };
         if matches!(tier, IngestTier::Skip) {
             crate::scanner::cursor::commit_ingest(&db, item.session.client, &item.session.session_id, &item.advanced)?;
-        } else if let Some(llm) = llm {
-            match crate::extractor::ingest::ingest_session(
-                &mut db, paths, llm, item, &signals, tier, &settings.extract, now_ms) {
-                Ok(written) => {
-                    pages_written.extend(written);
-                    ingested += 1;
-                    detail.outcome = SessionOutcome::Ingested;
-                }
+            slots.push(Slot { detail, prepared: None });
+        } else if llm.is_some() {
+            // 准备：per-session 失败 → record_failure + Failed + 继续（不中止 pass）。
+            match crate::extractor::ingest::prepare_ingest(
+                &db, paths, item, signals, tier, &settings.extract) {
+                Ok(prep) => slots.push(Slot { detail, prepared: Some(prep) }),
                 Err(e) => {
                     let n = crate::scanner::cursor::record_failure(
-                        &db, item.session.client, &item.session.session_id,
-                        settings.scan.ingest_retry_base_secs, now_ms)?;
-                    let cap = settings.scan.max_ingest_retries;
-                    if n >= cap {
-                        tracing::warn!(
-                            "ingest failed for {}:{} ({n}/{cap}) — shelved, will not retry until cursor reset: {e:#}",
-                            item.session.client.as_str(), item.session.session_id);
-                    } else {
-                        tracing::warn!(
-                            "ingest failed for {}:{} ({n}/{cap}) — backing off before retry: {e:#}",
-                            item.session.client.as_str(), item.session.session_id);
-                    }
+                        &db, crate::scanner::ClientId::parse(&detail.client).unwrap(),
+                        &detail.session_id, settings.scan.ingest_retry_base_secs, now_ms)?;
+                    tracing::warn!("prepare failed for {}:{} ({n}) — {e:#}", detail.client, detail.session_id);
                     detail.outcome = SessionOutcome::Failed(format!("{e:#}"));
+                    slots.push(Slot { detail, prepared: None });
                 }
             }
+        } else {
+            // llm=None 且非 Skip：不 prepare、不推进 anchor、不记失败，等后续 pass。
+            slots.push(Slot { detail, prepared: None });
         }
-        // (No LLM configured: leave the anchor unadvanced; the session is
-        // retried on a later pass once the LLM is available.)
+    }
+
+    // === 并发段（block_on，只做 chat）===
+    let mut run_slot_idx: Vec<usize> = Vec::new();
+    let mut to_run: Vec<crate::extractor::ingest::PreparedSession> = Vec::new();
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if let Some(p) = slot.prepared.take() {
+            run_slot_idx.push(i);
+            to_run.push(p);
+        }
+    }
+    let outcomes = if to_run.is_empty() {
+        Vec::new()
+    } else {
+        let client = llm.clone().expect("llm present when to_run non-empty");
+        rt.block_on(ingest_all(gate.clone(), client, to_run))
+    };
+
+    // === 提交段（主线程，占 &mut Db）===
+    // per-session metrics 暂存，供 Task 09 的 testrun 回调用；本任务先只驱动 outcome。
+    let mut per_session_metrics: Vec<(usize, LlmMetrics)> = Vec::new();
+    for (slot_i, outcome) in run_slot_idx.iter().zip(outcomes) {
+        let detail = &mut slots[*slot_i].detail;
+        let client_id = crate::scanner::ClientId::parse(&detail.client).unwrap();
+        match outcome.result {
+            Ok(resp) => {
+                match crate::extractor::ingest::commit_ingest_result(
+                    &mut db, paths, &outcome.prepared, &resp, now_ms) {
+                    Ok(written) => {
+                        pages_written.extend(written);
+                        ingested += 1;
+                        detail.outcome = SessionOutcome::Ingested;
+                    }
+                    Err(e) => {
+                        let n = crate::scanner::cursor::record_failure(
+                            &db, client_id, &detail.session_id,
+                            settings.scan.ingest_retry_base_secs, now_ms)?;
+                        tracing::warn!("commit(parse) failed for {}:{} ({n}) — {e:#}", detail.client, detail.session_id);
+                        detail.outcome = SessionOutcome::Failed(format!("{e:#}"));
+                    }
+                }
+            }
+            Err(_kind) => {
+                // Throttled 用尽重排 或 Content 或 panic → record_failure。
+                let n = crate::scanner::cursor::record_failure(
+                    &db, client_id, &detail.session_id,
+                    settings.scan.ingest_retry_base_secs, now_ms)?;
+                tracing::warn!("ingest chat failed for {}:{} ({n})", detail.client, detail.session_id);
+                detail.outcome = SessionOutcome::Failed("llm call failed".into());
+            }
+        }
+        per_session_metrics.push((*slot_i, outcome.metrics));
+    }
+    // 按 slot 顺序构建 per-session metrics 向量，写入调用方 sink。
+    let mut by_slot: Vec<Option<crate::llm::LlmMetrics>> = (0..slots.len()).map(|_| None).collect();
+    for (slot_i, m) in per_session_metrics.into_iter() {
+        by_slot[slot_i] = Some(m);
+    }
+    if let Some(sink) = session_metrics {
+        *sink = by_slot;
+    }
+
+    // === 进度回调（按 session 顺序）===
+    let mut scanned: Vec<SessionScan> = Vec::with_capacity(slots.len());
+    for (i, slot) in slots.iter().enumerate() {
         if let Some(cb) = progress {
-            cb(&detail, idx + 1, sessions);
+            cb(&slot.detail, i + 1, sessions);
         }
-        scanned.push(detail);
+        scanned.push(slot.detail.clone());
     }
 
     // 投影 pass：全局 digest + 项目投影 + 超期回收。stale reclaim / reconcile 每轮都做；
@@ -169,12 +324,18 @@ fn run_once_inner(
         if let Some(home) = home {
             let gate_open = interval_elapsed(&db, "last_projection_ms",
                 settings.projector.projection_interval_secs, now_ms)?;
-            if let Err(e) = crate::projector::run_projection_pass(
-                &db, paths, &home, llm.map(|l| l as &dyn LlmClient),
-                &settings.projector, gate_open, now_ms) {
-                tracing::warn!("projection pass failed: {e}");
+            match crate::projector::run_projection_pass_concurrent(
+                &db, paths, &home, &rt, gate.clone(),
+                llm.clone(), &settings.projector, gate_open, now_ms) {
+                Ok(outcome) => {
+                    // 只有 gate 开、且本 pass 无 projection Throttled 失败时才推进时间戳，
+                    // 使被限流的项目下一 pass 仍 gate-open 立即重试。
+                    if gate_open && !outcome.throttled {
+                        set_meta_ms(&db, "last_projection_ms", now_ms)?;
+                    }
+                }
+                Err(e) => tracing::warn!("projection pass failed: {e}"),
             }
-            if gate_open { set_meta_ms(&db, "last_projection_ms", now_ms)?; }
         }
     }
 
@@ -211,15 +372,14 @@ fn set_meta_ms(db: &Db, key: &str, now_ms: i64) -> Result<()> {
     Ok(())
 }
 
-/// Convenience wrapper used by the CLI: builds real readers + real LLM.
-/// The boxed client is wrapped in `WithDefaultModel` (plan 05) so the empty
-/// `ChatRequest.model` that `ingest_session`/`run_lint` send gets filled from
-/// `LlmSettings.model`. (Plan 04 provides `impl LlmClient for Box<dyn LlmClient>`.)
+/// 供 CLI 使用的便利包装：构建真实读取器 + 真实 LLM。
+/// boxed client 被包裹在 `WithDefaultModel` 中（plan 05），使得
+/// `ingest_session`/`run_lint` 发送的空 `ChatRequest.model` 会从
+/// `LlmSettings.model` 中填充。（Plan 04 提供 `impl LlmClient for Box<dyn LlmClient>`。）
 pub fn run_once(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64) -> Result<ScanSummary> {
     let readers = build_home_readers(settings);
     let llm = build_llm(settings, mk);
-    run_once_with(paths, settings, mk, now_ms, readers,
-        llm.as_ref().map(|l| l as &dyn LlmClient))
+    run_once_with(paths, settings, mk, now_ms, readers, llm)
 }
 
 fn build_home_readers(settings: &Settings) -> Vec<Box<dyn HistoryReader>> {
@@ -236,15 +396,18 @@ fn build_home_readers(settings: &Settings) -> Vec<Box<dyn HistoryReader>> {
     readers
 }
 
-/// Build the configured LLM client (redact-on-send is unconditional; privacy is
-/// achieved by pointing base_url at a self-hosted endpoint). `None` only when no
-/// client can be built (e.g. bad provider) — sessions then scan without ingest.
+/// 构建配置的 LLM client。返回 `Arc<dyn LlmClient>` 以便并发段 `spawn_blocking`
+/// 捕获（`'static` 共享）。`None` 仅当无法构建 client（如坏 provider）。
 fn build_llm(
     settings: &Settings,
     mk: &MasterKey,
-) -> Option<crate::extractor::ingest::WithDefaultModel<Box<dyn LlmClient>>> {
+) -> Option<Arc<dyn LlmClient>> {
     crate::llm::build_client(&settings.llm, mk).ok().map(|inner| {
-        crate::extractor::ingest::WithDefaultModel { inner, model: settings.llm.model.clone() }
+        let wrapped = crate::extractor::ingest::WithDefaultModel {
+            inner,
+            model: settings.llm.model.clone(),
+        };
+        Arc::new(wrapped) as Arc<dyn LlmClient>
     })
 }
 
@@ -263,34 +426,28 @@ pub fn run_once_testrun(
     session_filter: Option<&str>,
 ) -> Result<(ScanSummary, crate::llm::LlmMetrics)> {
     let readers = build_home_readers(settings);
-    let llm = build_llm(settings, mk).map(crate::llm::MeteredLlm::new);
-    // Projections land under the sandbox root (paths.root/projected/{.claude,...}).
+    // concrete 句柄用于最终 snapshot；clone coerce 成 trait object 传入编排。
+    let metered = crate::llm::build_client(&settings.llm, mk).ok().map(|inner| {
+        std::sync::Arc::new(crate::llm::MeteredLlm::new(crate::extractor::ingest::WithDefaultModel {
+            inner, model: settings.llm.model.clone(),
+        }))
+    });
+    let client: Option<Arc<dyn crate::llm::LlmClient>> =
+        metered.clone().map(|m| m as Arc<dyn crate::llm::LlmClient>);
     let projection_home = paths.root.join("projected");
 
-    // Bridge the plain per-session callback to one that also reports this
-    // session's LLM delta, read from the metered client (RefCell holds the last
-    // cumulative snapshot; the difference is this session's cost).
-    let last = std::cell::RefCell::new(crate::llm::LlmMetrics::default());
-    let bridge = progress.map(|emit| {
-        |detail: &SessionScan, i: usize, n: usize| {
-            let now = llm.as_ref().map(|l| l.snapshot()).unwrap_or_default();
-            let mut prev = last.borrow_mut();
-            let delta = crate::llm::LlmMetrics {
-                calls: now.calls - prev.calls,
-                input_tokens: now.input_tokens - prev.input_tokens,
-                output_tokens: now.output_tokens - prev.output_tokens,
-                duration: now.duration.saturating_sub(prev.duration),
-            };
-            *prev = now;
-            emit(detail, i, n, &delta);
-        }
-    });
-    let bridge_ref = bridge.as_ref().map(|b| b as &ProgressFn);
-
+    // 收集 per-session 精确 metrics，跑完后按顺序触发 testrun 回调。
+    let mut sink: Vec<Option<crate::llm::LlmMetrics>> = Vec::new();
     let summary = run_once_inner(paths, settings, mk, now_ms, readers,
-        llm.as_ref().map(|l| l as &dyn LlmClient),
-        Some(projection_home), bridge_ref, session_filter)?;
-    let metrics = llm.map(|l| l.snapshot()).unwrap_or_default();
+        client, Some(projection_home), None, session_filter, Some(&mut sink))?;
+
+    if let Some(emit) = progress {
+        for (i, scan) in summary.scanned.iter().enumerate() {
+            let m = sink.get(i).and_then(|o| o.clone()).unwrap_or_default();
+            emit(scan, i + 1, summary.scanned.len(), &m);
+        }
+    }
+    let metrics = metered.map(|m| m.snapshot()).unwrap_or_default();
     Ok((summary, metrics))
 }
 
@@ -381,7 +538,7 @@ fn run_lint_pass(paths: &Paths, settings: &Settings, mk: &MasterKey, now_ms: i64
     let llm = build_llm(settings, mk);
     let n = crate::lint::run_lint(
         &mut db, paths,
-        llm.as_ref().map(|l| l as &dyn crate::llm::LlmClient),
+        llm.as_ref().map(|l| &**l as &dyn crate::llm::LlmClient),
         &index_md, &sampled, now_ms,
     )?;
     tracing::info!("lint pass applied {n} ops");
@@ -476,9 +633,10 @@ mod tests {
 
         let settings = Settings::default();
         // run_once takes injected readers + llm for testability
+        let llm: Arc<dyn LlmClient> = Arc::new(FakeLlm);
         let summary = run_once_with(&paths, &settings, &mk, 9_000_000_000_000,
             vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))],
-            Some(&FakeLlm)).unwrap();
+            Some(llm)).unwrap();
         assert!(summary.sessions >= 1);
         // log.md got the ingest append
         let log = std::fs::read_to_string(paths.wiki_dir().join("log.md")).unwrap();
@@ -541,9 +699,10 @@ mod tests {
 
         let settings = Settings::default();
         // The pass must complete without error; promotion logic runs inside.
+        let llm: Arc<dyn LlmClient> = Arc::new(FakeLlm);
         let result = run_once_with(&paths, &settings, &mk, 9_000_000_000_000,
             vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))],
-            Some(&FakeLlm));
+            Some(llm));
         assert!(result.is_ok(), "run_once_with with promoted signal must not error: {:?}", result.err());
     }
 
@@ -569,9 +728,10 @@ mod tests {
         let mut f = std::fs::File::create(croot.join("s.jsonl")).unwrap();
         writeln!(f, r#"{{"type":"user","sessionId":"s","timestamp":"2020-01-01T00:00:00Z","cwd":"/p","message":{{"role":"user","content":"不对, wrong approach"}}}}"#).unwrap();
         let settings = Settings::default();
+        let llm: Arc<dyn LlmClient> = Arc::new(FakeLlm);
         let r = run_once_with(&paths, &settings, &mk, 9_000_000_000_000,
             vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))],
-            Some(&FakeLlm));
+            Some(llm));
         assert!(r.is_ok(), "current session persist-before-tiering makes freq reach threshold: {:?}", r.err());
     }
 
@@ -592,13 +752,145 @@ mod tests {
         let cwd = proj.join("src");
         writeln!(f, r#"{{"type":"user","sessionId":"s","timestamp":"2020-01-01T00:00:00Z","cwd":"{}","message":{{"role":"user","content":"hi"}}}}"#, cwd.display()).unwrap();
         let settings = Settings::default();
+        let llm: Arc<dyn LlmClient> = Arc::new(FakeLlm);
         run_once_with(&paths, &settings, &mk, 9_000_000_000_000,
             vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))],
-            Some(&FakeLlm)).unwrap();
+            Some(llm)).unwrap();
         let db = Db::open(&paths.db()).unwrap();
         let root: String = db.conn().query_row(
             "SELECT root FROM active_projects LIMIT 1", [], |r| r.get(0)).unwrap();
         assert_eq!(std::path::PathBuf::from(root), std::fs::canonicalize(&proj).unwrap(),
             "cwd subdir walked up to project root");
+    }
+
+    // 一个按调用序返回不同结果的 LLM：前 N 次 Throttled，之后成功。
+    struct ThrottleThenOk { throttle_times: std::sync::Mutex<usize> }
+    impl LlmClient for ThrottleThenOk {
+        fn chat(&self, _r: &ChatRequest) -> anyhow::Result<ChatResponse> {
+            let mut n = self.throttle_times.lock().unwrap();
+            if *n > 0 { *n -= 1; return Err(crate::llm::LlmError::throttled("429").into()); }
+            Ok(ChatResponse {
+                content: "[{\"op\":\"append\",\"path\":\"log.md\",\"content\":\"## ok\"}]".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn throttled_session_requeues_and_eventually_ingests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        let mk = MasterKey::load_or_create(&paths.master_key()).unwrap();
+        let croot = tmp.path().join("claude/projects/-p");
+        std::fs::create_dir_all(&croot).unwrap();
+        let mut f = std::fs::File::create(croot.join("s.jsonl")).unwrap();
+        for _ in 0..4 {
+            writeln!(f, r#"{{"type":"assistant","sessionId":"s","timestamp":"2020-01-01T00:00:00Z","cwd":"/p","message":{{"role":"assistant","content":[{{"type":"tool_use","name":"bash","input":{{"cmd":"ls"}}}}]}}}}"#).unwrap();
+        }
+        let settings = Settings::default();
+        let llm: std::sync::Arc<dyn LlmClient> =
+            std::sync::Arc::new(ThrottleThenOk { throttle_times: std::sync::Mutex::new(2) });
+        let summary = run_once_with(&paths, &settings, &mk, 9_000_000_000_000,
+            vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))],
+            Some(llm)).unwrap();
+        // 2 次限流后第 3 次成功 → 最终 ingested
+        assert_eq!(summary.ingested, 1, "限流重排后最终成功");
+        let log = std::fs::read_to_string(paths.wiki_dir().join("log.md")).unwrap();
+        assert!(log.contains("ok"));
+    }
+
+    // 总是 Throttled：超过 MAX_THROTTLE_REQUEUE 后转 record_failure，不 ingest。
+    struct AlwaysThrottle;
+    impl LlmClient for AlwaysThrottle {
+        fn chat(&self, _r: &ChatRequest) -> anyhow::Result<ChatResponse> {
+            Err(crate::llm::LlmError::throttled("429").into())
+        }
+    }
+
+    #[test]
+    fn persistent_throttle_gives_up_and_records_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        let mk = MasterKey::load_or_create(&paths.master_key()).unwrap();
+        let croot = tmp.path().join("claude/projects/-p");
+        std::fs::create_dir_all(&croot).unwrap();
+        let mut f = std::fs::File::create(croot.join("s.jsonl")).unwrap();
+        for _ in 0..4 {
+            writeln!(f, r#"{{"type":"assistant","sessionId":"s","timestamp":"2020-01-01T00:00:00Z","cwd":"/p","message":{{"role":"assistant","content":[{{"type":"tool_use","name":"bash","input":{{"cmd":"ls"}}}}]}}}}"#).unwrap();
+        }
+        let settings = Settings::default();
+        let llm: std::sync::Arc<dyn LlmClient> = std::sync::Arc::new(AlwaysThrottle);
+        let summary = run_once_with(&paths, &settings, &mk, 9_000_000_000_000,
+            vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))],
+            Some(llm)).unwrap();
+        assert_eq!(summary.ingested, 0);
+        // 记录了失败计数（进入 backoff）
+        let retry = crate::scanner::cursor::load_retry(
+            &crate::db::Db::open(&paths.db()).unwrap(),
+            crate::scanner::ClientId::ClaudeCode, "s").unwrap();
+        assert!(retry.fail_count >= 1, "持续限流最终 record_failure");
+    }
+
+    struct PanicLlm;
+    impl LlmClient for PanicLlm {
+        fn chat(&self, _r: &ChatRequest) -> anyhow::Result<ChatResponse> {
+            panic!("simulated chat panic");
+        }
+    }
+
+    #[test]
+    fn chat_panic_records_failure_and_does_not_abort_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        let mk = MasterKey::load_or_create(&paths.master_key()).unwrap();
+        let croot = tmp.path().join("claude/projects/-p");
+        std::fs::create_dir_all(&croot).unwrap();
+        let mut f = std::fs::File::create(croot.join("s.jsonl")).unwrap();
+        for _ in 0..4 {
+            writeln!(f, r#"{{"type":"assistant","sessionId":"s","timestamp":"2020-01-01T00:00:00Z","cwd":"/p","message":{{"role":"assistant","content":[{{"type":"tool_use","name":"bash","input":{{"cmd":"ls"}}}}]}}}}"#).unwrap();
+        }
+        let settings = Settings::default();
+        let llm: std::sync::Arc<dyn LlmClient> = std::sync::Arc::new(PanicLlm);
+        // pass 不应 panic 逃逸；该 session 记为 Failed 且 record_failure。
+        let summary = run_once_with(&paths, &settings, &mk, 9_000_000_000_000,
+            vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))],
+            Some(llm)).unwrap();
+        assert_eq!(summary.ingested, 0);
+        let retry = crate::scanner::cursor::load_retry(
+            &crate::db::Db::open(&paths.db()).unwrap(),
+            crate::scanner::ClientId::ClaudeCode, "s").unwrap();
+        assert!(retry.fail_count >= 1, "panic 也走 record_failure（不绕过 backoff）");
+    }
+
+    #[test]
+    fn testrun_per_session_metrics_aggregate_attempts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        crate::wiki::init_wiki(&paths).unwrap();
+        let mk = MasterKey::load_or_create(&paths.master_key()).unwrap();
+        let croot = tmp.path().join("claude/projects/-p");
+        std::fs::create_dir_all(&croot).unwrap();
+        let mut f = std::fs::File::create(croot.join("s.jsonl")).unwrap();
+        for _ in 0..4 {
+            writeln!(f, r#"{{"type":"assistant","sessionId":"s","timestamp":"2020-01-01T00:00:00Z","cwd":"/p","message":{{"role":"assistant","content":[{{"type":"tool_use","name":"bash","input":{{"cmd":"ls"}}}}]}}}}"#).unwrap();
+        }
+        let settings = Settings::default();
+        let llm: std::sync::Arc<dyn LlmClient> =
+            std::sync::Arc::new(ThrottleThenOk { throttle_times: std::sync::Mutex::new(1) });
+        let mut sink: Vec<Option<crate::llm::LlmMetrics>> = Vec::new();
+        let readers: Vec<Box<dyn crate::scanner::HistoryReader>> =
+            vec![Box::new(crate::scanner::claude_code::ClaudeCodeReader::new(tmp.path().join("claude/projects")))];
+        run_once_inner(&paths, &settings, &mk, 9_000_000_000_000, readers,
+            Some(llm), None, None, None, Some(&mut sink)).unwrap();
+        // 该 session：1 次限流 + 1 次成功 = 2 calls。
+        let m = sink.iter().flatten().find(|m| m.calls > 0).expect("has metrics");
+        assert_eq!(m.calls, 2, "限流 1 次 + 成功 1 次 = 2 次 attempt");
     }
 }

@@ -79,36 +79,52 @@ pub const FULL_INSTRUCTIONS: &str = "\n## Depth: FULL\n\
 Do the complete job: overlap detection against existing pages, multi-page\n\
 updates, pitfall pages for negative signals, and cross-links between pages.\n";
 
-/// Build the redacted ingest prompt: schema conventions + current index +
-/// annotated phase-one signals + normalized transcript + output contract.
-/// EVERY session-derived string passes through `redact` before inclusion
-/// (design doc lines 388–392).
+/// 拆分的 ingest prompt：稳定前缀（跨 session 不变，命中 prefix caching）
+/// 与可变后缀（每 session 变）。组装规则见并发段/`build_ingest_body`。
+pub struct IngestPrompt {
+    pub stable_prefix: String,
+    pub variable_suffix: String,
+}
+
+/// 构建重排后的 ingest prompt：稳定前缀含 header/任务说明 + tier 指令 + OUTPUT_CONTRACT + schema + index；
+/// 可变后缀含 signals + transcript。每 session-derived 字符串都通过 `redact` 处理
+/// (design doc lines 388–392)。
 pub fn build_ingest_prompt(
     messages: &[Message],
     signals: &[Signal],
     index_md: &str,
     schema_md: &str,
+    tier: IngestTier,
     max_transcript_chars: usize,
-) -> String {
-    let mut p = String::new();
-    p.push_str(
+) -> IngestPrompt {
+    // ---- 稳定前缀：header/任务说明 + tier 指令 + OUTPUT_CONTRACT + schema + index ----
+    let mut prefix = String::new();
+    prefix.push_str(
         "You maintain a personal engineering wiki distilled from AI coding sessions.\n\
          Extract durable experience using this skeleton: Context / Key Exchanges /\n\
          Decisions Made / Lessons Learned / Action Items. Skip routine tool calls\n\
          and trivial exchanges.\n\n",
     );
-    p.push_str("## Wiki maintenance conventions (schema.md)\n");
-    p.push_str(schema_md);
-    p.push_str("\n## Current wiki index (index.md)\n");
-    p.push_str(index_md);
-    p.push_str("\n## Phase-one signals (pre-annotated priorities)\n");
+    prefix.push_str(match tier {
+        IngestTier::Light => LIGHT_INSTRUCTIONS,
+        _ => FULL_INSTRUCTIONS,
+    });
+    prefix.push_str(OUTPUT_CONTRACT);
+    prefix.push_str("\n## Wiki maintenance conventions (schema.md)\n");
+    prefix.push_str(schema_md);
+    prefix.push_str("\n## Current wiki index (index.md)\n");
+    prefix.push_str(index_md);
+
+    // ---- 可变后缀：phase-one signals + transcript ----
+    let mut suffix = String::new();
+    suffix.push_str("\n## Phase-one signals (pre-annotated priorities)\n");
     for s in signals {
         let neg = if s.kind.is_negative() {
             " [NEGATIVE — prioritize as a pitfall]"
         } else {
             ""
         };
-        p.push_str(&format!(
+        suffix.push_str(&format!(
             "- {}{}: pattern={} evidence={}\n",
             s.kind.as_str(),
             neg,
@@ -116,32 +132,31 @@ pub fn build_ingest_prompt(
             redact(&truncate_field(&s.evidence, 400)),
         ));
     }
-    p.push_str("\n## Session transcript (normalized, redacted)\n");
-    // Budget the transcript section only (the prefix above is bounded). A giant
-    // session would otherwise blow past the model's context window and fail on
-    // every retry; once we cross the budget we stop and mark the elision so the
-    // LLM knows the tail was dropped rather than the session simply ending.
-    let transcript_start = p.len();
+    suffix.push_str("\n## Session transcript (normalized, redacted)\n");
+    // 预算 transcript 部分（上面的 prefix 已有界）。一个巨大 session 否则会吹爆
+    // model 的 context 窗口并在每次重试时失败；一旦超过预算我们停止并标记 elision
+    // 使得 LLM 知道尾部被删除而不是 session 简单结束。
+    let transcript_start = suffix.len();
     let mut elided = 0usize;
     for m in messages {
-        if p.len() - transcript_start >= max_transcript_chars {
+        if suffix.len() - transcript_start >= max_transcript_chars {
             elided += 1;
             continue;
         }
-        p.push_str(&format!(
+        suffix.push_str(&format!(
             "[{:?}] {}\n",
             m.role,
             redact(&truncate_field(&m.text, MAX_FIELD_CHARS))
         ));
         if let Some(tu) = &m.tool_use {
-            p.push_str(&format!(
+            suffix.push_str(&format!(
                 "  tool_use {}: {}\n",
                 tu.name,
                 redact(&truncate_field(&tu.input, MAX_FIELD_CHARS))
             ));
         }
         if let Some(tr) = &m.tool_result {
-            p.push_str(&format!(
+            suffix.push_str(&format!(
                 "  tool_result (error={}): {}\n",
                 tr.is_error,
                 redact(&truncate_field(&tr.output, MAX_FIELD_CHARS))
@@ -149,13 +164,26 @@ pub fn build_ingest_prompt(
         }
     }
     if elided > 0 {
-        p.push_str(&format!(
+        suffix.push_str(&format!(
             "\n[... {elided} later messages elided: session exceeded the ingest \
              prompt budget of {max_transcript_chars} chars ...]\n"
         ));
     }
-    p.push_str(OUTPUT_CONTRACT);
-    p
+
+    IngestPrompt { stable_prefix: prefix, variable_suffix: suffix }
+}
+
+/// 把拆分的 prompt 组装为标准两条-message 的 ChatRequest：
+/// system=稳定前缀、user=可变后缀。各 provider 的 body builder 据此产出最优布局
+/// （OpenAI 连续前缀命中自动 caching；Anthropic 把 system 标 cache_control）。
+pub fn build_ingest_chat_request(prompt: &IngestPrompt) -> ChatRequest {
+    ChatRequest {
+        model: String::new(),
+        messages: vec![
+            ChatMessage { role: "system".into(), content: prompt.stable_prefix.clone() },
+            ChatMessage { role: "user".into(), content: prompt.variable_suffix.clone() },
+        ],
+    }
 }
 
 /// Extract the top-level JSON array from an LLM reply. Starts at the first `[`
@@ -360,6 +388,89 @@ pub fn finalize_ops(paths: &Paths, ops: Vec<FileOp>, source: &str) -> Result<Vec
     Ok(out)
 }
 
+/// 准备段产物：一个 session 完成 db 侧工作后、供并发 chat + 提交段消费的全部数据。
+pub struct PreparedSession {
+    pub item: ScanItem,
+    pub signals: Vec<Signal>,
+    pub tier: IngestTier,
+    pub has_promoted_negative: bool,
+    pub prompt: IngestPrompt,
+    pub range: (i64, i64),
+    pub op_id: String,
+    pub source: String,
+}
+
+/// 准备段（占 db）：计算 range/op_id/source（依赖旧 cursor + item.advanced）、
+/// promotion 快照、读 wiki seed、建拆分 prompt。调用方须已确保 tier != Skip 且
+/// llm 存在（Skip / llm=None 不走这里，见 daemon 编排）。
+pub fn prepare_ingest(
+    db: &Db,
+    paths: &Paths,
+    item: ScanItem,
+    signals: Vec<Signal>,
+    tier: IngestTier,
+    extract: &ExtractSettings,
+) -> Result<PreparedSession> {
+    let client = item.session.client;
+    let session_id = item.session.session_id.clone();
+
+    wiki::init_wiki(paths)?;
+    let old = cursor::load(db, client, &session_id)?;
+    // Ingest range for the deterministic op_id and provenance line. Byte-offset
+    // clients use last_byte_offset; seq-cursor clients (opencode) keep offset
+    // at 0 and use last_rowid — max() picks whichever the client advances, so
+    // successive batches of the same session never collide on op_id.
+    let range = (
+        old.last_byte_offset.max(old.last_rowid),
+        item.advanced.last_byte_offset.max(item.advanced.last_rowid),
+    );
+    let op_id = journal::op_id_for_ingest(client, &session_id, range);
+    let source = source_line(client, &session_id, range);
+
+    // promotion 快照：此刻（本 session signals 已 persist、后续 session 尚未）判定。
+    let mut has_promoted_negative = false;
+    for s in signals.iter().filter(|s| s.kind.is_negative()) {
+        if should_promote(db, s.kind, &s.pattern, s.project.as_deref(), extract)? {
+            has_promoted_negative = true;
+            break;
+        }
+    }
+
+    let index_md = std::fs::read_to_string(paths.wiki_dir().join("index.md"))?;
+    let schema_md = std::fs::read_to_string(paths.wiki_dir().join("schema.md"))?;
+    let prompt = build_ingest_prompt(
+        &item.messages, &signals, &index_md, &schema_md, tier, extract.ingest_max_prompt_chars);
+
+    Ok(PreparedSession { item, signals, tier, has_promoted_negative, prompt, range, op_id, source })
+}
+
+/// 提交段（占 &mut Db）：解析 ops → 用快照做 promotion → finalize（用存好的 source）
+/// → 原子提交（用存好的 op_id 与原 item.advanced 推进 cursor）。返回写入的 wiki 路径。
+pub fn commit_ingest_result(
+    db: &mut Db,
+    paths: &Paths,
+    prepared: &PreparedSession,
+    resp: &crate::llm::ChatResponse,
+    now_ms: i64,
+) -> Result<Vec<String>> {
+    let client = prepared.item.session.client;
+    let session_id = prepared.item.session.session_id.clone();
+
+    let mut ops = parse_ops(&resp.content)?;
+    enforce_pitfall_promotion(&mut ops, prepared.has_promoted_negative);
+    let ops = finalize_ops(paths, ops, &prepared.source)?;
+    let written: Vec<String> = ops.iter().map(|op| match op {
+        FileOp::Upsert { path, .. } => path.clone(),
+        FileOp::Append { path, .. } => path.clone(),
+    }).collect();
+    journal::commit_file_ops(
+        db, paths, &prepared.op_id, "ingest", &ops,
+        Some((client, session_id, prepared.item.advanced.clone())),
+        now_ms,
+    )?;
+    Ok(written)
+}
+
 /// Full ingest for one complete session at the decided tier. Skip = advance
 /// the cursor only (zero tokens, design doc line 378). Light/Full = redacted
 /// prompt -> LLM ops -> promotion enforcement -> finalize -> journal commit
@@ -378,67 +489,13 @@ pub fn ingest_session(
 ) -> Result<Vec<String>> {
     let client = item.session.client;
     let session_id = item.session.session_id.clone();
-
     if tier == IngestTier::Skip {
         cursor::commit_ingest(&*db, client, &session_id, &item.advanced)?;
         return Ok(Vec::new());
     }
-
-    wiki::init_wiki(paths)?;
-    let old = cursor::load(&*db, client, &session_id)?;
-    // Ingest range for the deterministic op_id and provenance line. Byte-offset
-    // clients use last_byte_offset; seq-cursor clients (opencode) keep offset
-    // at 0 and use last_rowid — max() picks whichever the client advances, so
-    // successive batches of the same session never collide on op_id.
-    let range = (
-        old.last_byte_offset.max(old.last_rowid),
-        item.advanced.last_byte_offset.max(item.advanced.last_rowid),
-    );
-    let op_id = journal::op_id_for_ingest(client, &session_id, range);
-
-    let index_md = std::fs::read_to_string(paths.wiki_dir().join("index.md"))?;
-    let schema_md = std::fs::read_to_string(paths.wiki_dir().join("schema.md"))?;
-    let mut prompt = build_ingest_prompt(
-        &item.messages, signals, &index_md, &schema_md, extract.ingest_max_prompt_chars);
-    prompt.push_str(match tier {
-        IngestTier::Light => LIGHT_INSTRUCTIONS,
-        _ => FULL_INSTRUCTIONS,
-    });
-
-    let resp = llm.chat(&ChatRequest {
-        // Left empty on purpose: the daemon (M14) wraps its configured client
-        // in `WithDefaultModel`, which fills this from `LlmSettings.model`.
-        model: String::new(),
-        messages: vec![ChatMessage { role: "user".into(), content: prompt }],
-    })?;
-    let mut ops = parse_ops(&resp.content)?;
-
-    let mut has_promoted = false;
-    for s in signals.iter().filter(|s| s.kind.is_negative()) {
-        if should_promote(&*db, s.kind, &s.pattern, s.project.as_deref(), extract)? {
-            has_promoted = true;
-            break;
-        }
-    }
-    enforce_pitfall_promotion(&mut ops, has_promoted);
-
-    let source = source_line(client, &session_id, range);
-    let ops = finalize_ops(paths, ops, &source)?;
-    // Capture the wiki-relative path each op touches, for diagnostics upstream.
-    let written: Vec<String> = ops.iter().map(|op| match op {
-        FileOp::Upsert { path, .. } => path.clone(),
-        FileOp::Append { path, .. } => path.clone(),
-    }).collect();
-    journal::commit_file_ops(
-        db,
-        paths,
-        &op_id,
-        "ingest",
-        &ops,
-        Some((client, session_id, item.advanced.clone())),
-        now_ms,
-    )?;
-    Ok(written)
+    let prepared = prepare_ingest(db, paths, item.clone(), signals.to_vec(), tier, extract)?;
+    let resp = llm.chat(&build_ingest_chat_request(&prepared.prompt))?;
+    commit_ingest_result(db, paths, &prepared, &resp, now_ms)
 }
 
 /// Adapter for M14: wraps a configured client and fills `ChatRequest.model`
@@ -584,6 +641,7 @@ mod parse_tests {
 mod prompt_tests {
     use super::*;
     use crate::extractor::signals::{Signal, SignalKind};
+    use crate::extractor::tiering::IngestTier;
     use crate::scanner::{Message, Role};
 
     fn msg(text: &str) -> Message {
@@ -598,6 +656,33 @@ mod prompt_tests {
     }
 
     #[test]
+    fn ingest_prompt_stable_prefix_contains_header_and_contract_and_tier() {
+        let msgs = vec![Message {
+            role: Role::User, text: "hello".into(), timestamp_ms: 0,
+            tool_use: None, tool_result: None, cwd: None,
+        }];
+        let p = build_ingest_prompt(&msgs, &[], "INDEXMD", "SCHEMAMD",
+            IngestTier::Full, 10_000);
+        // 稳定前缀含 header、schema、index、OUTPUT_CONTRACT、FULL tier 指令
+        assert!(p.stable_prefix.contains("You maintain"));
+        assert!(p.stable_prefix.contains("SCHEMAMD"));
+        assert!(p.stable_prefix.contains("INDEXMD"));
+        assert!(p.stable_prefix.contains("Depth: FULL"));
+        // 可变后缀含 transcript，不含 index/schema
+        assert!(p.variable_suffix.contains("hello"));
+        assert!(!p.variable_suffix.contains("INDEXMD"));
+        assert!(!p.variable_suffix.contains("SCHEMAMD"));
+    }
+
+    #[test]
+    fn ingest_prompt_light_tier_uses_light_instructions() {
+        let p = build_ingest_prompt(&[], &[], "i", "s",
+            IngestTier::Light, 10_000);
+        assert!(p.stable_prefix.contains("Depth: LIGHT"));
+        assert!(!p.stable_prefix.contains("Depth: FULL"));
+    }
+
+    #[test]
     fn prompt_redacts_secrets_in_transcript_and_evidence() {
         let messages = vec![msg("my key is sk-abcDEF012345678901234567890123 ok")];
         let signals = vec![Signal {
@@ -606,10 +691,11 @@ mod prompt_tests {
             project: Some("/proj".into()),
             evidence: "password=hunter2 was leaked".into(),
         }];
-        let p = build_ingest_prompt(&messages, &signals, "# idx", "# schema", 600_000);
-        assert!(!p.contains("sk-abcDEF012345678901234567890123"));
-        assert!(!p.contains("hunter2"));
-        assert!(p.contains("***REDACTED***"));
+        let p = build_ingest_prompt(&messages, &signals, "# idx", "# schema", IngestTier::Full, 600_000);
+        let combined = &format!("{}{}", p.stable_prefix, p.variable_suffix);
+        assert!(!combined.contains("sk-abcDEF012345678901234567890123"));
+        assert!(!combined.contains("hunter2"));
+        assert!(combined.contains("***REDACTED***"));
     }
 
     #[test]
@@ -620,14 +706,15 @@ mod prompt_tests {
             project: None,
             evidence: "e".into(),
         }];
-        let p = build_ingest_prompt(&[msg("hello")], &signals, "# THE-INDEX", "# THE-SCHEMA", 600_000);
-        assert!(p.contains("THE-INDEX"));
-        assert!(p.contains("THE-SCHEMA"));
-        assert!(p.contains("rejection"), "signal kind listed");
-        assert!(p.contains("NEGATIVE"), "negative signals flagged for priority");
-        assert!(p.contains("Key Exchanges"), "compiler 5-field skeleton present");
-        assert!(p.contains("\"op\""), "structured output contract present");
-        assert!(p.contains("target_path"), "overlap protocol in contract");
+        let p = build_ingest_prompt(&[msg("hello")], &signals, "# THE-INDEX", "# THE-SCHEMA", IngestTier::Full, 600_000);
+        let combined = &format!("{}{}", p.stable_prefix, p.variable_suffix);
+        assert!(p.stable_prefix.contains("THE-INDEX"));
+        assert!(p.stable_prefix.contains("THE-SCHEMA"));
+        assert!(combined.contains("rejection"), "signal kind listed");
+        assert!(combined.contains("NEGATIVE"), "negative signals flagged for priority");
+        assert!(combined.contains("Key Exchanges"), "compiler 5-field skeleton present");
+        assert!(combined.contains("\"op\""), "structured output contract present");
+        assert!(combined.contains("target_path"), "overlap protocol in contract");
     }
 
     #[test]
@@ -636,14 +723,16 @@ mod prompt_tests {
         // are elided with a marker naming the budget (so a giant session can't
         // blow past the model's context window and fail on every retry).
         let messages: Vec<Message> = (0..50).map(|i| msg(&format!("message number {i} with some body text"))).collect();
-        let p = build_ingest_prompt(&messages, &[], "# idx", "# schema", 200);
-        assert!(p.contains("later messages elided"), "elision marker present");
-        assert!(p.contains("[User] message number 0"), "early messages kept");
-        assert!(!p.contains("message number 49"), "tail dropped");
+        let p = build_ingest_prompt(&messages, &[], "# idx", "# schema", IngestTier::Full, 200);
+        let combined = &format!("{}{}", p.stable_prefix, p.variable_suffix);
+        assert!(combined.contains("later messages elided"), "elision marker present");
+        assert!(combined.contains("[User] message number 0"), "early messages kept");
+        assert!(!combined.contains("message number 49"), "tail dropped");
         // A generous budget keeps everything, no marker.
-        let p2 = build_ingest_prompt(&messages, &[], "# idx", "# schema", 600_000);
-        assert!(!p2.contains("later messages elided"), "no elision when under budget");
-        assert!(p2.contains("message number 49"), "all messages kept under budget");
+        let p2 = build_ingest_prompt(&messages, &[], "# idx", "# schema", IngestTier::Full, 600_000);
+        let combined2 = &format!("{}{}", p2.stable_prefix, p2.variable_suffix);
+        assert!(!combined2.contains("later messages elided"), "no elision when under budget");
+        assert!(combined2.contains("message number 49"), "all messages kept under budget");
     }
 
     #[test]
@@ -834,5 +923,41 @@ mod session_tests {
             .chat(&ChatRequest { model: String::new(), messages: vec![ChatMessage { role: "user".into(), content: "x".into() }] })
             .unwrap();
         assert_eq!(*wrapped.inner.0.lock().unwrap(), "gpt-4o");
+    }
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use super::*;
+    use crate::scanner::{ClientId, Cursor, Message, Role, SessionRef, SessionState};
+    use crate::scanner::run::ScanItem;
+    use tempfile::tempdir;
+
+    #[test]
+    fn prepare_computes_range_op_id_source_matching_serial() {
+        let tmp = tempdir().unwrap();
+        let paths = crate::paths::Paths::new(tmp.path().join(".aicodemem"));
+        paths.ensure_layout().unwrap();
+        let db = crate::db::Db::open(&paths.db()).unwrap();
+
+        let advanced = Cursor { last_byte_offset: 100, ..Default::default() };
+        let item = ScanItem {
+            session: SessionRef { client: ClientId::ClaudeCode, session_id: "s1".into(),
+                path: tmp.path().join("s.jsonl") },
+            messages: vec![Message { role: Role::User, text: "hi".into(), timestamp_ms: 0,
+                tool_use: None, tool_result: None, cwd: None }],
+            advanced: advanced.clone(),
+            state: SessionState::Complete,
+        };
+        let extract = crate::config::ExtractSettings::default();
+        let prep = prepare_ingest(&db, &paths, item, vec![],
+            crate::extractor::tiering::IngestTier::Full, &extract).unwrap();
+
+        // range = (旧 cursor max=0, advanced max=100)
+        assert_eq!(prep.range, (0, 100));
+        // op_id / source 与直接调用底层函数一致（幂等锚点）
+        assert_eq!(prep.op_id,
+            crate::wiki::journal::op_id_for_ingest(ClientId::ClaudeCode, "s1", (0, 100)));
+        assert_eq!(prep.source, source_line(ClientId::ClaudeCode, "s1", (0, 100)));
     }
 }

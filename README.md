@@ -1,5 +1,7 @@
 # aicodemem
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 A cross-AI-client **memory hub**, written in Rust as a single binary that runs
 as a daemon, a CLI, and a local web server.
 
@@ -255,4 +257,4 @@ Node toolchain.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+MIT + No Capture License (MITNC-1.1). See [LICENSE](LICENSE).
